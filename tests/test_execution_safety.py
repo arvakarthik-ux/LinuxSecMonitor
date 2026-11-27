@@ -401,8 +401,8 @@ class TestApprovalIntegrity:
         # This should be added for 3A.4
         assert hasattr(record, 'argv')
 
-    def test_approval_revalidated_before_exec(self):
-        """Test that approval is revalidated immediately before execution."""
+    def test_approval_revalidated_before_exec(self, monkeypatch):
+        """A missing terminal must not create or consume an approval record."""
         # The core.py does call approval.consume() which validates
         # But it doesn't re-resolve and verify the executable
         # This documents the current behavior
@@ -410,6 +410,12 @@ class TestApprovalIntegrity:
         clock = iter([1000.0, 1000.0, 1001.0])
         manager = ApprovalManager(ttl_seconds=300, clock=lambda: next(clock))
 
+        monkeypatch.setattr(
+            "builtins.open",
+            lambda *args, **kwargs: pytest.fail(
+                "terminal=None must not acquire /dev/tty implicitly"
+            ),
+        )
         record = manager.request_approval(
             repository_content_hash="hash",
             argv=("git", "checkout", "main"),

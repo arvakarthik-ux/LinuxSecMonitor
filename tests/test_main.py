@@ -119,6 +119,7 @@ def test_safe_run_cli_reports_decision_without_serializing_command_arguments(
     seen = {}
     monkeypatch.setattr(main, "review_repository_for_execution", lambda *a, **k: report)
     monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+    monkeypatch.setattr(main, "open_controlling_terminal", lambda: None)
 
     def approve(result, repository, command, *, json_output=False):
         seen["command"] = command
@@ -222,6 +223,7 @@ def test_safe_run_cli_cancellation_returns_three(tmp_path, monkeypatch):
         },
     )
     monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+    monkeypatch.setattr(main, "open_controlling_terminal", lambda: None)
 
     def cancelled_runner(result, repository, command, *, json_output=False):
         result["command_status"] = "cancelled"
@@ -256,6 +258,7 @@ def test_safe_run_cli_json_output_includes_command_outcome(tmp_path, monkeypatch
         },
     )
     monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+    monkeypatch.setattr(main, "open_controlling_terminal", lambda: None)
 
     def approve(result, repository, command, *, json_output=False):
         seen["json_output"] = json_output

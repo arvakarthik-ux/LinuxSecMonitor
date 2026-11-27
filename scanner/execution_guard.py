@@ -20,6 +20,30 @@ from .repository_scanner import scan_repository
 from .repository_security_scanner import scan_repository_security
 
 
+# Internal CLI entry points can request lazy terminal acquisition. Public
+# approval APIs use ``None`` to mean no terminal was supplied and fail closed.
+AUTO_TERMINAL = object()
+
+
+def open_controlling_terminal() -> BinaryIO | None:
+    """Open /dev/tty only for an explicit interactive approval flow."""
+    try:
+        terminal = open("/dev/tty", "r+b", buffering=0)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not os.isatty(terminal.fileno()):
+            terminal.close()
+            return None
+    except (AttributeError, OSError, ValueError):
+        try:
+            terminal.close()
+        except OSError:
+            pass
+        return None
+    return terminal
+
+
 def review_repository_for_execution(
     repository: str | Path,
     *,
@@ -97,14 +121,11 @@ def confirm_execution(
     other than the exact token ``RUN`` fail closed. When ``prompt`` is None
     the default prompt text is used exactly as before.
     """
-    opened = None
     is_binary = False
     try:
         if terminal is None:
-            opened = open("/dev/tty", "r+b", buffering=0)
-            terminal = opened
-            is_binary = True
-        elif hasattr(terminal, "mode") and "b" in getattr(terminal, "mode", ""):
+            return False
+        if hasattr(terminal, "mode") and "b" in getattr(terminal, "mode", ""):
             is_binary = True
 
         prompt_text = (
@@ -140,12 +161,6 @@ def confirm_execution(
         return answer.removesuffix("\n").removesuffix("\r") == "RUN"
     except (OSError, EOFError, KeyboardInterrupt):
         return False
-    finally:
-        if opened is not None:
-            try:
-                opened.close()
-            except OSError:
-                pass
 
 
 def run_reviewed_command(

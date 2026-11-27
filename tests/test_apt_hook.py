@@ -452,12 +452,15 @@ def test_detection_without_tty_is_blocked(monkeypatch):
     assert "explicit terminal approval was not received" in output
 
 
-def test_prompt_fails_closed_when_no_terminal_can_be_opened(monkeypatch):
-    def unavailable(*args, **kwargs):
-        raise OSError("no controlling terminal")
-
-    monkeypatch.setattr(apt_hook, "open", unavailable, raising=False)
-    assert apt_hook._prompt_for_detection() is False
+def test_prompt_requires_explicit_terminal_and_never_opens_one_implicitly(monkeypatch):
+    monkeypatch.setattr(
+        apt_hook, "open",
+        lambda *args, **kwargs: pytest.fail(
+            "the prompt must not acquire /dev/tty from terminal=None"
+        ),
+        raising=False,
+    )
+    assert apt_hook._prompt_for_detection(None) is False
 
 
 def test_prompt_fails_closed_when_approval_terminal_is_unavailable(monkeypatch):

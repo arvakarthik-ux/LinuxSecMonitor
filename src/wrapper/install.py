@@ -76,6 +76,7 @@ def _fail(reason: str) -> int:
 def main():
     try:
         from src.wrapper.core import CommandWrapper
+        from scanner.execution_guard import AUTO_TERMINAL
         from src.wrapper.path import PathManager
 
         # Derive the wrapper directory from this script's own location so no
@@ -89,7 +90,9 @@ def main():
 
         argv = [command] + sys.argv[1:]
         path_manager = PathManager(script_path.parent)
-        wrapper = CommandWrapper(command, argv, path_manager=path_manager)
+        wrapper = CommandWrapper(
+            command, argv, path_manager=path_manager, terminal=AUTO_TERMINAL,
+        )
         return wrapper.execute()
     except Exception as exc:
         return _fail(type(exc).__name__ + ": " + str(exc))

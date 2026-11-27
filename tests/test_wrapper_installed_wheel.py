@@ -75,6 +75,7 @@ def _run(
     cwd,
     timeout: int = TIMEOUT,
     start_new_session: bool = False,
+    stdin=None,
 ) -> subprocess.CompletedProcess:
     """Run a bounded subprocess with an explicit environment."""
     return subprocess.run(
@@ -87,6 +88,7 @@ def _run(
         errors="replace",
         timeout=timeout,
         start_new_session=start_new_session,
+        stdin=stdin,
     )
 
 
@@ -1392,6 +1394,10 @@ class TestUninstallLifecycle:
             env=_env(installed.home, SYSTEM_PATH),
             cwd=installed.home,
             timeout=30,
+            # Keep the interactive-shell check independent of pytest's
+            # controlling terminal and any queued parent-shell input.
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
         )
         assert which.returncode == 0, which.stderr
         resolved = [line for line in which.stdout.splitlines() if line.strip()]

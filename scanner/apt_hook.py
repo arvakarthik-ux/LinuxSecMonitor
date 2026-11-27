@@ -34,6 +34,13 @@ APPROVAL_TIMEOUT_SECONDS = 300
 _NO_APPROVAL_TERMINAL = object()
 
 
+class _AutoApprovalTerminal:
+    """Ask the hook to open /dev/tty after dropping privileges."""
+
+
+_AUTO_APPROVAL_TERMINAL = _AutoApprovalTerminal()
+
+
 class AptProtocolError(ValueError):
     """Raised when APT hook input is malformed or incomplete."""
 
@@ -590,16 +597,11 @@ def _scan_with_trusted_path(
 
 def _prompt_for_detection(terminal: TextIO | BinaryIO | None = None) -> bool:
     """Require exact interactive approval before APT may continue."""
-    opened = None
     is_binary = False
     try:
-        if terminal is _NO_APPROVAL_TERMINAL:
+        if terminal is None or terminal is _NO_APPROVAL_TERMINAL:
             return False
-        if terminal is None:
-            opened = open("/dev/tty", "r+b", buffering=0)
-            terminal = opened
-            is_binary = True
-        elif hasattr(terminal, "mode") and "b" in getattr(terminal, "mode", ""):
+        if hasattr(terminal, "mode") and "b" in getattr(terminal, "mode", ""):
             is_binary = True
 
         prompt = (
@@ -636,18 +638,10 @@ def _prompt_for_detection(terminal: TextIO | BinaryIO | None = None) -> bool:
         return answer.removesuffix("\n").removesuffix("\r") == "INSTALL"
     except (OSError, EOFError, KeyboardInterrupt):
         return False
-    finally:
-        if opened is not None:
-            try:
-                opened.close()
-            except OSError:
-                pass
-
-
 def run_apt_preinstall_hook(
     *,
     stream: BinaryIO | None = None,
-    terminal: TextIO | BinaryIO | None = None,
+    terminal: TextIO | BinaryIO | None | _AutoApprovalTerminal = _AUTO_APPROVAL_TERMINAL,
     scanner: Callable[[Path], MalwareAssessment] = scan_deb,
     output: TextIO | None = None,
 ) -> int:
@@ -900,7 +894,7 @@ def run_apt_preinstall_hook(
     # Open the controlling terminal after privilege drop, as _apt user.
     # This ensures the terminal is never held with root privileges.
     owns_terminal = False
-    if terminal is None and any(
+    if terminal is _AUTO_APPROVAL_TERMINAL and any(
         result.get("status") in {"detected", "no_detection"}
         and result.get("coverage_complete") is True
         and unchanged
@@ -911,6 +905,8 @@ def run_apt_preinstall_hook(
             owns_terminal = True
         except OSError:
             terminal = _NO_APPROVAL_TERMINAL
+    elif terminal is _AUTO_APPROVAL_TERMINAL or terminal is None:
+        terminal = _NO_APPROVAL_TERMINAL
 
     approved = _prompt_for_detection(terminal)
     if owns_terminal and hasattr(terminal, "close"):

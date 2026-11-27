@@ -26,7 +26,11 @@ from scanner.apt_lifecycle import (
     validate_trusted_runtime,
 )
 from scanner.diagnostics import collect_diagnostics
-from scanner.execution_guard import review_repository_for_execution, run_reviewed_command
+from scanner.execution_guard import (
+    open_controlling_terminal,
+    review_repository_for_execution,
+    run_reviewed_command,
+)
 from scanner.malware_scanner import MAX_PACKAGE_BYTES, MalwareAssessment, scan_deb
 from scanner.package_scanner import Package
 from scanner.repository_scanner import scan_repository
@@ -813,9 +817,23 @@ def _run_safe_repository_command(
 
     # Always call run_reviewed_command so it updates the report with the
     # correct command_status (blocked_incomplete, blocked_detection, cancelled, etc.)
-    command_exit = run_reviewed_command(
-        report, repository, command, json_output=json_output,
-    )
+    approval_terminal = open_controlling_terminal()
+    try:
+        if approval_terminal is None:
+            command_exit = run_reviewed_command(
+                report, repository, command, json_output=json_output,
+            )
+        else:
+            command_exit = run_reviewed_command(
+                report, repository, command, terminal=approval_terminal,
+                json_output=json_output,
+            )
+    finally:
+        if approval_terminal is not None:
+            try:
+                approval_terminal.close()
+            except OSError:
+                pass
 
     if json_output:
         rendered = json.dumps(report, indent=2) + "\n"

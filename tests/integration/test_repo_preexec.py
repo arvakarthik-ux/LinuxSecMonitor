@@ -552,7 +552,8 @@ def test_cli_safe_run_blocked_incomplete(tmp_path):
         "--safe-run", str(repo),
         "--",
         sys.executable, "-c", f"from pathlib import Path; Path({json.dumps(str(marker))}).touch()"
-    ], input="RUN\n", capture_output=True, text=True, timeout=30, cwd=Path(__file__).parents[2])
+    ], input="RUN\n", capture_output=True, text=True, timeout=30,
+        cwd=Path(__file__).parents[2], start_new_session=True)
 
     # Scan is now complete (no_detection), but confirmation fails due to no TTY
     assert result.returncode == 3
@@ -572,7 +573,8 @@ def test_cli_safe_run_cancellation(tmp_path):
         "--safe-run", str(repo),
         "--",
         sys.executable, "-c", f"from pathlib import Path; Path({json.dumps(str(marker))}).touch()"
-    ], input="CANCEL\n", capture_output=True, text=True, timeout=30, cwd=Path(__file__).parents[2])
+    ], input="CANCEL\n", capture_output=True, text=True, timeout=30,
+        cwd=Path(__file__).parents[2], start_new_session=True)
 
     # Scan is now complete, but confirmation fails due to no TTY (input goes to stdin, not /dev/tty)
     assert result.returncode == 3
@@ -593,7 +595,8 @@ def test_cli_safe_run_json_output(tmp_path):
         "--output", str(output_file),
         "--",
         sys.executable, "-c", f"from pathlib import Path; Path({json.dumps(str(marker))}).touch()"
-    ], input="RUN\n", capture_output=True, text=True, timeout=30, cwd=Path(__file__).parents[2])
+    ], input="RUN\n", capture_output=True, text=True, timeout=30,
+        cwd=Path(__file__).parents[2], start_new_session=True)
 
     # Scan is now complete, but confirmation fails due to no TTY
     assert result.returncode == 3

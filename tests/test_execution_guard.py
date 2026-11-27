@@ -200,7 +200,10 @@ def test_malware_detection_blocks_even_with_complete_coverage(tmp_path, monkeypa
 
 def test_run_fails_closed_without_tty(monkeypatch):
     monkeypatch.setattr(
-        "builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no tty")),
+        "builtins.open",
+        lambda *args, **kwargs: pytest.fail(
+            "terminal=None must not acquire /dev/tty implicitly"
+        ),
     )
     assert execution_guard.confirm_execution(terminal=None) is False
 

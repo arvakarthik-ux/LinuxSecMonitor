@@ -15,6 +15,10 @@ from scanner.child_environment import (
     build_child_environment,
     build_gui_session_environment,
 )
+from scanner.execution_guard import (
+    AUTO_TERMINAL,
+    open_controlling_terminal,
+)
 
 from .commands import CommandClassifier, Tier
 from .detection import RepositoryDetector, RepositoryInfo
@@ -364,15 +368,28 @@ class CommandWrapper:
         from .approval import ApprovalManager
         from .scanners import repository_content_hash
         approval = ApprovalManager(ttl_seconds=300.0)
-        record = approval.request_approval(
-            repository_content_hash=str(report["repository_content_hash"]),
-            argv=decision.argv,
-            working_directory=self.cwd,
-            config_hash=self.classifier.get_config_hash(),
-            scanner_versions=report.get("scanner_versions", {}),
-            malware_db_version=self.classifier.get_malware_db_version(),
-            report=report,
-        )
+        approval_terminal = self.terminal
+        owns_terminal = False
+        if approval_terminal is AUTO_TERMINAL:
+            approval_terminal = open_controlling_terminal()
+            owns_terminal = approval_terminal is not None
+        try:
+            record = approval.request_approval(
+                repository_content_hash=str(report["repository_content_hash"]),
+                argv=decision.argv,
+                working_directory=self.cwd,
+                config_hash=self.classifier.get_config_hash(),
+                scanner_versions=report.get("scanner_versions", {}),
+                malware_db_version=self.classifier.get_malware_db_version(),
+                report=report,
+                terminal=approval_terminal,
+            )
+        finally:
+            if owns_terminal and approval_terminal is not None:
+                try:
+                    approval_terminal.close()
+                except OSError:
+                    pass
         if record is None:
             print("[LinuxSecMonitor] Approval cancelled or unavailable", file=sys.stderr)
             return 3
@@ -482,7 +499,6 @@ class CommandWrapper:
         from .report import build_unified_report, render_terminal
         from .scanners import ScannerOrchestrator, repository_content_hash
         from scanner.execution_guard import confirm_execution
-
         current_hash = repository_content_hash(root)
         cache_key = CacheKey.from_repository(
             root,
@@ -526,7 +542,21 @@ class CommandWrapper:
         assert report is not None
         print(render_terminal(report), file=sys.stderr)
 
-        accepted = confirm_execution(terminal=self.terminal, prompt=POST_CLONE_PROMPT)
+        approval_terminal = self.terminal
+        owns_terminal = False
+        if approval_terminal is AUTO_TERMINAL:
+            approval_terminal = open_controlling_terminal()
+            owns_terminal = approval_terminal is not None
+        try:
+            accepted = confirm_execution(
+                terminal=approval_terminal, prompt=POST_CLONE_PROMPT,
+            )
+        finally:
+            if owns_terminal and approval_terminal is not None:
+                try:
+                    approval_terminal.close()
+                except OSError:
+                    pass
         if not accepted:
             print(
                 "[LinuxSecMonitor] Clone remains on disk, unaccepted",
