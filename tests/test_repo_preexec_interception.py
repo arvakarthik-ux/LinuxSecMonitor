@@ -17,8 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("build")
-
 if shutil.which("bash") is None or shutil.which("git") is None:
     pytest.skip("bash and git are required", allow_module_level=True)
 
@@ -32,7 +30,6 @@ def _env(home: Path, path: str) -> dict[str, str]:
         "PATH": path,
         "LANG": "C.UTF-8",
         "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TERMINAL_PROMPT": "0",
     }
 
@@ -130,6 +127,7 @@ from pathlib import Path
 from src.wrapper import scanners
 from src.wrapper.approval import ApprovalManager
 from scanner import execution_guard
+from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
 
 
 def _record(event):
@@ -139,7 +137,7 @@ def _record(event):
             stream.write(json.dumps(event) + "\\n")
 
 
-def _scan(self, repository):
+def _scan(self, repository, argv=()):
     root = Path(repository).resolve()
     _record({"event": "scan", "root": str(root)})
     result = {
@@ -162,6 +160,11 @@ def _scan(self, repository):
         },
         "scanner_versions": {"c6-fixture": "1"},
     }
+    (result["git_hook_config_coverage"], result["git_hook_findings"],
+     result["git_hook_config_fingerprint"], result["git_hook_config_reason_code"],
+     result["git_hook_config_diagnostics"]) = assess_git_hook_config_coverage_with_reason(
+        root, argv=tuple(argv),
+    )
     _record({"event": "scan_complete", "root": str(root)})
     return result
 
@@ -200,7 +203,7 @@ def installed_wrapper(tmp_path_factory):
     build_env = _env(build_home, os.environ.get("PATH", "/usr/bin:/bin"))
     built = _run(
         [
-            sys.executable,
+            "/usr/bin/python3",
             "-m",
             "build",
             "--no-isolation",

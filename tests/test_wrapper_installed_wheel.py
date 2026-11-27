@@ -40,8 +40,6 @@ import pytest
 
 from p4_1_home_rc_guard import guard_primary_home_rc
 
-pytest.importorskip("build")
-
 if shutil.which("bash") is None:
     pytest.skip("bash is required for wrapper install tests", allow_module_level=True)
 if shutil.which("git") is None:
@@ -172,6 +170,7 @@ import os
 from pathlib import Path
 from src.wrapper import scanners
 from src.wrapper.approval import ApprovalManager
+from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
 
 child_home = (
     os.environ.get("LSM_P45_TEST_CHILD_HOME")
@@ -197,7 +196,7 @@ def _record(event):
             stream.write(json.dumps(event) + "\\n")
 
 
-def _scan(self, repository):
+def _scan(self, repository, argv=()):
     root = Path(repository).resolve()
     mode = os.environ.get("LSM_P42_SCAN_MODE", "complete")
     _record({"event": "scan", "root": str(root), "mode": mode})
@@ -256,6 +255,11 @@ def _scan(self, repository):
         "security": security,
         "scanner_versions": {"fixture": "1"},
     }
+    (result["git_hook_config_coverage"], result["git_hook_findings"],
+     result["git_hook_config_fingerprint"], result["git_hook_config_reason_code"],
+     result["git_hook_config_diagnostics"]) = assess_git_hook_config_coverage_with_reason(
+        root, argv=tuple(argv),
+    )
     if os.environ.get("LSM_P43_EVENT_LOG"):
         _record({"event": "scan_complete", "root": str(root), "mode": mode})
     return result
@@ -311,12 +315,12 @@ def _bin_snapshot(wrapper_dir: Path) -> dict[str, tuple]:
 
 @pytest.fixture(scope="module")
 def built_wheel(tmp_path_factory):
-    """Build wheel + sdist once, offline, with local tooling only."""
+    """Build a wheel once, offline, with the Linux build frontend."""
     dist = tmp_path_factory.mktemp("dist")
     build_home = tmp_path_factory.mktemp("build-home")
     proc = _run(
         [
-            sys.executable, "-m", "build", "--no-isolation",
+            "/usr/bin/python3", "-m", "build", "--no-isolation", "--wheel",
             "--outdir", str(dist), str(REPO_ROOT),
         ],
         env=_env(build_home, os.environ.get("PATH", SYSTEM_PATH)),
@@ -527,8 +531,6 @@ class TestInstalledPostCloneReview:
     ):
         home = tmp_path / "p42-home"
         home.mkdir()
-        global_git_config = tmp_path / "gitconfig"
-        global_git_config.write_text("", encoding="utf-8")
         base_env = _env(
             home,
             os.pathsep.join([str(home / ".local" / "bin"), "/usr/bin", "/bin"]),
@@ -540,7 +542,6 @@ class TestInstalledPostCloneReview:
             base_env["XDG_CONFIG_HOME"] = str(home / ".config")
         base_env.update(
             GIT_CONFIG_NOSYSTEM="1",
-            GIT_CONFIG_GLOBAL=str(global_git_config),
             GIT_TERMINAL_PROMPT="0",
         )
         install = _run(
@@ -703,7 +704,7 @@ class TestInstalledPostCloneReview:
         ("scan_mode", "blocked_text"),
         [
             ("incomplete", "repository inspection is incomplete"),
-            ("scanner_error", "security scanner assessment is incomplete"),
+            ("scanner_error", "repository inspection is incomplete (security=incomplete_coverage)"),
             ("malware", "malware detected"),
             ("integrity_mismatch", "repository content changed after scanning"),
         ],

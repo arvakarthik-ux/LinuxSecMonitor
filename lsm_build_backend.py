@@ -1,21 +1,14 @@
 """PEP 517 build backend for LinuxSecMonitor.
 
-The source checkout intentionally keeps ``src`` as a namespace package
-(no ``src/__init__.py``): with the checkout on ``sys.path`` ahead of an
-installed wheel, a regular ``src/__init__.py`` in the checkout would win
-over the venv's installed copy and defeat the "installed package, not the
-source checkout" requirement (gate G2).
-
-The *installed* distribution, however, must provide a regular ``src``
-package so that ``import src.wrapper`` resolves into site-packages even
-when the source checkout is the current working directory. This backend
-therefore injects a minimal ``src/__init__.py`` for the duration of each
-build (sdist and wheel alike) and removes it again afterwards, so build
-artifacts contain the file while the checkout does not retain it.
+The source checkout includes ``src/__init__.py`` so a module launched from
+the checkout resolves this source package ahead of a stale installed copy.
+The initializer is included normally in wheels and sdists. For build inputs
+that omit it, this backend injects the generated initializer for the duration
+of metadata and artifact generation, then removes only the file it created.
 
 Ownership of an existing ``src/__init__.py`` is decided by content: only
-the exact generated content is treated as ours and cleaned up, so a file
-written by a user or another tool is never deleted.
+the exact generated content is treated as an interrupted build artifact;
+other existing content is preserved.
 """
 
 from __future__ import annotations

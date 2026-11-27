@@ -14,6 +14,7 @@ from scanner import child_environment
 from scanner.child_environment import (
     TRUSTED_PATH_DIRS,
     build_child_environment,
+    build_gui_session_environment,
     is_dangerous_environment_key,
 )
 
@@ -337,6 +338,60 @@ class TestTrustedPath:
         )
         with pytest.raises(RuntimeError):
             build_child_environment(cwd=tmp_path, parent=_controlled_parent())
+
+
+class TestGuiSessionEnvironment:
+    def test_private_desktop_session_is_retained_for_explicit_gui_launch(self, tmp_path):
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        authority = tmp_path / "Xauthority"
+        authority.write_bytes(b"test-auth")
+        authority.chmod(0o600)
+        sockets = []
+        try:
+            wayland = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            wayland.bind(str(runtime / "wayland-0"))
+            sockets.append(wayland)
+            bus = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            bus.bind(str(runtime / "bus"))
+            sockets.append(bus)
+
+            env = build_gui_session_environment({
+                "DISPLAY": ":0.0",
+                "XAUTHORITY": str(authority),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DBUS_SESSION_BUS_ADDRESS": (
+                    f"unix:path={runtime / 'bus'},guid=012345abcdef"
+                ),
+                "PYTHONPATH": "/untrusted",
+            })
+
+            assert env == {
+                "DISPLAY": ":0.0",
+                "XAUTHORITY": str(authority),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DBUS_SESSION_BUS_ADDRESS": (
+                    f"unix:path={runtime / 'bus'},guid=012345abcdef"
+                ),
+            }
+        finally:
+            for server in sockets:
+                server.close()
+
+    def test_invalid_or_unowned_desktop_values_are_omitted(self, tmp_path):
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(mode=0o700)
+        runtime.chmod(0o755)
+        env = build_gui_session_environment({
+            "DISPLAY": ";touch /tmp/untrusted",
+            "XAUTHORITY": "relative-auth",
+            "XDG_RUNTIME_DIR": str(runtime),
+            "WAYLAND_DISPLAY": "../../outside",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/other-bus",
+        })
+        assert env == {}
 
 
 @pytest.mark.skipif(

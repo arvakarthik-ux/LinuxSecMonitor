@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import subprocess
 import sys
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -356,27 +357,35 @@ POST_CLONE_PROMPT = (
     "reviewed snapshot (this does not authorize any later command): "
 )
 
+# These tests exercise the in-process wrapper. Do not let a separately
+# installed user shell shim intercept Git commands used to prepare fixtures.
+SYSTEM_GIT = shutil.which("git", path="/usr/bin:/bin") or "/usr/bin/git"
+
 
 def _make_source_repo(path: Path, filename: str = "file.txt") -> None:
     """Create a real local Git seed repository (offline)."""
     path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=path, check=True,
+    subprocess.run([SYSTEM_GIT, "init", "-q", "-b", "main"], cwd=path, check=True,
                    capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"],
+    subprocess.run([SYSTEM_GIT, "config", "user.email", "test@example.com"],
                    cwd=path, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=path,
+    subprocess.run([SYSTEM_GIT, "config", "user.name", "Test"], cwd=path,
                    check=True, capture_output=True)
     (path / filename).write_text("seed content\n")
-    subprocess.run(["git", "add", filename], cwd=path, check=True,
+    subprocess.run([SYSTEM_GIT, "add", filename], cwd=path, check=True,
                    capture_output=True)
-    subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=path,
+    subprocess.run([SYSTEM_GIT, "commit", "-q", "-m", "seed"], cwd=path,
                    check=True, capture_output=True)
 
 
-def complete_scan_side_effect(root):
+def complete_scan_side_effect(root, argv=()):
     """ScannerOrchestrator.scan double: content-aware complete, clean result."""
     root = Path(root)
     content_hash = repository_content_hash(root)
+    from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
+    hook_status, hook_findings, hook_fingerprint, hook_reason, hook_diagnostics = (
+        assess_git_hook_config_coverage_with_reason(root, argv=tuple(argv))
+    )
     return {
         "repository": str(root),
         "repository_content_hash": content_hash,
@@ -394,6 +403,11 @@ def complete_scan_side_effect(root):
                     "errors": [], "detections": []},
         "security": {"status": "completed", "coverage_complete": True,
                      "errors": [], "findings": []},
+        "git_hook_config_coverage": hook_status,
+        "git_hook_findings": hook_findings,
+        "git_hook_config_fingerprint": hook_fingerprint,
+        "git_hook_config_reason_code": hook_reason,
+        "git_hook_config_diagnostics": hook_diagnostics,
     }
 
 
@@ -424,7 +438,7 @@ def perform_clone(argv_tail, cwd, scan_side_effect, terminal, record=None):
             "post-clone review must not use the approval manager"),
     ), patch(
         "src.wrapper.scanners.ScannerOrchestrator.scan",
-        side_effect=scan_side_effect,
+        side_effect=lambda root, **kwargs: scan_side_effect(root),
     ), patch(
         "src.wrapper.core.subprocess.run", side_effect=recording_run,
     ):
@@ -816,7 +830,7 @@ class TestCloneReviewFailClosed:
         wrapper = _review_wrapper(destination, terminal)
         with patch(
             "src.wrapper.scanners.ScannerOrchestrator.scan",
-            side_effect=lambda root: scan_side_effect(Path(root)),
+            side_effect=lambda root, **kwargs: scan_side_effect(Path(root)),
         ):
             return wrapper._review_cloned_repository(destination)
 

@@ -67,6 +67,41 @@ the installation command below explicitly changes `/etc/apt/apt.conf.d` and
 creates an ownership receipt under `/var/lib/linuxsecmonitor`.
 Use `python -m pip install '.[test]'` in the virtual environment to add pytest.
 
+### Developer-only wrapper diagnostic tests
+
+For the fixed wrapper diagnostic subset, install the test extra in this
+checkout's `.venv`, change to the checkout root, then run exactly:
+
+```bash
+.venv/bin/python -m src.wrapper.diagnostic_test_runner
+```
+
+This developer-only entry point accepts no arguments and invokes only fixed
+test nodes from `tests/test_wrapper_scanner_integration.py` and
+`tests/test_wrapper_core.py`. It verifies that both Python and pytest come
+from this checkout's `.venv`. Scanner entry points, `ScannerOrchestrator`,
+and subprocess creation are mocked to reject calls before collection. It is
+not a general Python or pytest passthrough and does not alter the normal
+guard. These focused diagnostics do not diagnose or clear a prior
+“repository inspection is incomplete” block; that requires stage-specific
+evidence from a saved scan report.
+
+### One stage-aware wrapper review
+
+From this checkout root, run this exact command to make the active command
+wrapper delegate one repository review to this checkout's validated virtual
+environment:
+
+```bash
+python3 -m src.wrapper.diagnostic_repository_review
+```
+
+The command accepts no arguments and always reviews this checkout. It emits a
+JSON report containing inventory, malware, and security stage statuses, bounded
+reason codes, coverage, and limitations. The wrapper delegates directly to the
+validated checkout interpreter with a fixed trusted environment; it does not
+run a separate outer scan or re-enter the wrapper.
+
 Use `linuxsecmonitor --doctor` inside the environment to check read-only
 platform and tool prerequisites. To stop using the command in the current
 shell, deactivate the virtual environment. To uninstall only LinuxSecMonitor

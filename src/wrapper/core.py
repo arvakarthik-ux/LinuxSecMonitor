@@ -11,7 +11,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional, Sequence
 
-from scanner.child_environment import build_child_environment
+from scanner.child_environment import (
+    build_child_environment,
+    build_gui_session_environment,
+)
 
 from .commands import CommandClassifier, Tier
 from .detection import RepositoryDetector, RepositoryInfo
@@ -25,6 +28,121 @@ POST_CLONE_PROMPT = (
     "Post-clone review complete. Type exactly RUN to acknowledge this "
     "reviewed snapshot (this does not authorize any later command): "
 )
+
+FRESH_CHECKOUT_ROOT = Path("/home/kali/LinuxSecMonitor-fresh")
+FRESH_VENV_SETUP_PATH = "/usr/bin:/bin"
+
+
+def _is_vscode_shell_launcher(argv: Sequence[str]) -> bool:
+    """Match the packaged VS Code CLI invoked through its POSIX shell wrapper."""
+    if (
+        len(argv) < 2
+        or Path(argv[0]).name not in {"sh", "dash"}
+        or argv[1] not in {"/usr/bin/code", "/bin/code"}
+    ):
+        return False
+    try:
+        return Path(argv[1]).resolve(strict=True) == Path("/usr/share/code/bin/code")
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _is_fresh_venv_setup(
+    command_name: str, argv: Sequence[str], cwd: Path,
+) -> bool:
+    """Match only the one approved fresh-checkout venv setup invocation."""
+    return (
+        command_name == "python3"
+        and tuple(argv) == ("python3", "-m", "venv", ".venv")
+        and Path(cwd).resolve() == FRESH_CHECKOUT_ROOT
+    )
+
+
+def _is_fresh_test_install(
+    command_name: str, argv: Sequence[str], cwd: Path,
+) -> bool:
+    """Match only installation of this checkout's pytest extra."""
+    return (
+        command_name == "python3"
+        and tuple(argv) == ("python3", "-m", "pip", "install", ".[test]")
+        and Path(cwd).resolve() == FRESH_CHECKOUT_ROOT
+    )
+
+
+def _is_fresh_repository_review(
+    command_name: str, argv: Sequence[str], cwd: Path,
+) -> bool:
+    """Match only the checkout's fixed stage-aware repository review."""
+    return (
+        command_name == "python3"
+        and tuple(argv) == (
+            "python3", "-m", "src.wrapper.diagnostic_repository_review",
+        )
+        and Path(cwd).resolve() == FRESH_CHECKOUT_ROOT
+    )
+
+
+def _validated_fresh_venv_python(
+    checkout_root: Path, trusted_python: Path,
+) -> Optional[Path]:
+    """Return the venv's lexical interpreter path only for a valid local venv."""
+    try:
+        root = Path(checkout_root).resolve(strict=True)
+        if root != FRESH_CHECKOUT_ROOT or not root.is_dir():
+            return None
+        venv = root / ".venv"
+        venv_stat = venv.lstat()
+        if (
+            venv.is_symlink() or not venv.is_dir()
+            or venv_stat.st_uid != os.geteuid() or venv_stat.st_mode & 0o022
+        ):
+            return None
+
+        config = venv / "pyvenv.cfg"
+        config_stat = config.lstat()
+        if (
+            config.is_symlink() or not config.is_file()
+            or config_stat.st_uid != os.geteuid() or config_stat.st_mode & 0o022
+            or config_stat.st_size > 4096
+        ):
+            return None
+        values: dict[str, str] = {}
+        for line in config.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "=" not in stripped:
+                return None
+            key, value = (part.strip() for part in stripped.split("=", 1))
+            if not key or key in values:
+                return None
+            values[key] = value
+        trusted = Path(trusted_python).resolve(strict=True)
+        configured_home = Path(values.get("home", ""))
+        if (
+            not configured_home.is_absolute()
+            or configured_home.resolve(strict=True) != trusted.parent
+            or values.get("include-system-site-packages", "").casefold() != "false"
+        ):
+            return None
+
+        bin_dir = venv / "bin"
+        bin_stat = bin_dir.lstat()
+        if (
+            bin_dir.is_symlink() or not bin_dir.is_dir()
+            or bin_stat.st_uid != os.geteuid() or bin_stat.st_mode & 0o022
+        ):
+            return None
+        executable = bin_dir / "python"
+        executable_stat = executable.lstat()
+        if executable_stat.st_uid != os.geteuid() or not executable.is_file() or not os.access(executable, os.X_OK):
+            return None
+        resolved_executable = executable.resolve(strict=True)
+        if not executable.is_symlink() or resolved_executable != trusted:
+            return None
+        return executable.absolute()
+    except (OSError, RuntimeError, UnicodeError, ValueError):
+        return None
 
 
 class WrapperTier(Enum):
@@ -174,6 +292,12 @@ class CommandWrapper:
         Returns:
             Exit code from the executed command
         """
+        if _is_fresh_venv_setup(self.command_name, self.argv, self.cwd):
+            return self._run_fresh_venv_setup()
+        if _is_fresh_test_install(self.command_name, self.argv, self.cwd):
+            return self._run_fresh_test_install()
+        if _is_fresh_repository_review(self.command_name, self.argv, self.cwd):
+            return self._run_fresh_repository_review()
         decision = self._make_decision()
 
         if decision.is_passthrough:
@@ -203,8 +327,9 @@ class CommandWrapper:
 
         if decision.repository and decision.repository.is_repository:
             report = self._scan_repository(decision)
-            if report.get("coverage_complete") is not True:
-                print("[LinuxSecMonitor] BLOCKED: repository inspection is incomplete", file=sys.stderr)
+            block_reason = self._inspection_block_reason(report)
+            if block_reason:
+                print(f"[LinuxSecMonitor] BLOCKED: {block_reason}", file=sys.stderr)
                 return 1
             if report.get("malware_findings"):
                 print("[LinuxSecMonitor] BLOCKED: confirmed malware detected", file=sys.stderr)
@@ -213,6 +338,9 @@ class CommandWrapper:
                 if finding.get("severity") == "CRITICAL":
                     print("[LinuxSecMonitor] BLOCKED: critical security finding", file=sys.stderr)
                     return 1
+            if not self._hook_report_current(report, decision.repository.root, decision.argv):
+                print("[LinuxSecMonitor] BLOCKED: Git hook configuration changed or is unresolved", file=sys.stderr)
+                return 1
 
         return self._run_command(decision.argv)
 
@@ -225,8 +353,9 @@ class CommandWrapper:
             return 1
 
         report = self._scan_repository(decision)
-        if report.get("coverage_complete") is not True:
-            print("[LinuxSecMonitor] BLOCKED: repository inspection is incomplete", file=sys.stderr)
+        block_reason = self._inspection_block_reason(report)
+        if block_reason:
+            print(f"[LinuxSecMonitor] BLOCKED: {block_reason}", file=sys.stderr)
             return 1
         if report.get("malware_findings") or report.get("repository_changed_during_scan"):
             print("[LinuxSecMonitor] BLOCKED: malware detected or repository assessment invalid", file=sys.stderr)
@@ -247,6 +376,9 @@ class CommandWrapper:
         if record is None:
             print("[LinuxSecMonitor] Approval cancelled or unavailable", file=sys.stderr)
             return 3
+        if not self._hook_report_current(report, decision.repository.root, decision.argv):
+            print("[LinuxSecMonitor] BLOCKED: Git hook configuration changed or is unresolved", file=sys.stderr)
+            return 1
         if not approval.consume(
             record,
             repository_content_hash=repository_content_hash(decision.repository.root),
@@ -257,6 +389,10 @@ class CommandWrapper:
             malware_db_version=self.classifier.get_malware_db_version(),
         ):
             print("[LinuxSecMonitor] Approval revalidation failed", file=sys.stderr)
+            return 1
+
+        if not self._hook_report_current(report, decision.repository.root, decision.argv):
+            print("[LinuxSecMonitor] BLOCKED: Git hook configuration changed or is unresolved", file=sys.stderr)
             return 1
 
         return self._run_command(
@@ -363,14 +499,15 @@ class CommandWrapper:
             and cached.get("repository_changed_during_scan") is not True
             and cached.get("repository_content_hash") == current_hash
         ):
-            report = cached
-        else:
+            report = self._revalidate_cached_hook_coverage(cached, root, self.argv)
+        if report is None:
             self.cache.invalidate(cache_key)
-            scan = ScannerOrchestrator(timeout_seconds=120.0).scan(root)
+            scan = ScannerOrchestrator(timeout_seconds=120.0).scan(root, argv=self.argv)
             report = build_unified_report(scan)
             report["scanner_versions"] = scan.get("scanner_versions", {})
             if (
                 report.get("coverage_complete") is True
+                and not self._git_hook_config_block_reason(report)
                 and report.get("repository_changed_during_scan") is not True
                 and report.get("repository_content_hash") == current_hash
             ):
@@ -411,6 +548,15 @@ class CommandWrapper:
             )
             return 1
 
+        if not self._hook_report_current(report, root, self.argv):
+            self.cache.invalidate(cache_key)
+            print(
+                "[LinuxSecMonitor] Git hook configuration changed or is unresolved; "
+                "the clone remains on disk, unaccepted",
+                file=sys.stderr,
+            )
+            return 1
+
         print(
             "[LinuxSecMonitor] Post-clone snapshot review accepted; this grants "
             "no authorization for any later command",
@@ -427,19 +573,37 @@ class CommandWrapper:
         if not isinstance(report, dict) or not report:
             return "assessment is missing"
         if report.get("coverage_complete") is not True:
-            return "repository inspection is incomplete"
+            return (
+                CommandWrapper._inspection_block_reason(report)
+                or "repository inspection is incomplete (scan=incomplete_coverage)"
+            )
         if report.get("repository_changed_during_scan") is True:
             return "repository changed during scanning"
+        if CommandWrapper._git_hook_config_block_reason(report):
+            return (
+                "Git hook configuration coverage is unresolved "
+                "(git_hooks=git_hook_unresolved)"
+            )
         scanner_status = report.get("scanner_status")
         if not isinstance(scanner_status, dict):
             return "scanner status is unavailable"
-        for name, status in scanner_status.items():
-            if (
-                not isinstance(status, dict)
-                or status.get("coverage_complete") is not True
-                or status.get("errors")
-            ):
-                return f"{name} scanner assessment is incomplete"
+        allowed_codes = {
+            "timeout", "scanner_error", "invalid_result", "incomplete_coverage",
+            "repository_changed", "snapshot_error", "scan_lock_error", "file_limit",
+            "entry_limit", "size_limit", "time_limit", "filesystem_read_error",
+            "filesystem_error",
+        }
+        for name in ("inventory", "malware", "security"):
+            stage = scanner_status.get(name)
+            if not isinstance(stage, dict):
+                return f"repository inspection is incomplete ({name}=missing_result)"
+            if stage.get("coverage_complete") is not True or stage.get("errors"):
+                candidate = stage.get("reason_code")
+                if isinstance(candidate, str) and candidate in allowed_codes:
+                    code = candidate
+                else:
+                    code = "scanner_error" if stage.get("errors") else "incomplete_coverage"
+                return f"repository inspection is incomplete ({name}={code})"
         malware_status = (scanner_status.get("malware") or {}).get("status") \
             if isinstance(scanner_status.get("malware"), dict) else None
         if malware_status == "detected" or report.get("malware_findings"):
@@ -459,15 +623,118 @@ class CommandWrapper:
         if decision.cache_key is not None:
             cached = self.cache.get(decision.cache_key)
             if isinstance(cached, dict) and cached.get("coverage_complete") is True:
-                return cached
+                refreshed = self._revalidate_cached_hook_coverage(
+                    cached, decision.repository.root, decision.argv,
+                )
+                if refreshed is not None:
+                    return refreshed
+                self.cache.invalidate(decision.cache_key)
 
         scanner = ScannerOrchestrator(timeout_seconds=120.0)
-        scan = scanner.scan(decision.repository.root)
+        scan = scanner.scan(decision.repository.root, argv=decision.argv)
         report = build_unified_report(scan)
         report["scanner_versions"] = scan.get("scanner_versions", {})
-        if report.get("coverage_complete") is True and decision.cache_key is not None:
+        if (
+            report.get("coverage_complete") is True
+            and not self._git_hook_config_block_reason(report)
+            and decision.cache_key is not None
+        ):
             self.cache.set(decision.cache_key, report)
         return report
+
+    @staticmethod
+    def _revalidate_cached_hook_coverage(
+        report: dict[str, object],
+        repository: Path,
+        argv: Sequence[str],
+    ) -> Optional[dict[str, object]]:
+        """Refresh mutable Git hook coverage before reusing a cached report."""
+        from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
+
+        status, findings, fingerprint, reason_code, diagnostics = assess_git_hook_config_coverage_with_reason(
+            repository, argv=tuple(argv),
+        )
+        refreshed = dict(report)
+        refreshed["git_hook_config_coverage"] = status
+        refreshed["git_hook_config_reason_code"] = reason_code
+        refreshed["git_hook_config_diagnostics"] = diagnostics
+        refreshed["git_hook_findings"] = findings
+        refreshed["git_hook_config_fingerprint"] = fingerprint
+        if status != "complete":
+            return refreshed
+        if (
+            report.get("git_hook_config_coverage") == "complete"
+            and report.get("git_hook_findings") == findings
+            and report.get("git_hook_config_fingerprint") == fingerprint
+        ):
+            return refreshed
+        return None
+
+    @staticmethod
+    def _inspection_block_reason(report: dict[str, object]) -> Optional[str]:
+        """Return a bounded, privacy-safe fail-closed inspection reason."""
+        if report.get("coverage_complete") is not True:
+            allowed = {"timeout", "scanner_error", "invalid_result", "incomplete_coverage",
+                       "repository_changed", "snapshot_error", "scan_lock_error",
+                       "file_limit", "entry_limit", "size_limit", "time_limit",
+                       "filesystem_read_error", "filesystem_error", "missing_result"}
+            status = report.get("scanner_status")
+            stages = []
+            if isinstance(status, dict):
+                for name in ("inventory", "malware", "security"):
+                    item = status.get(name)
+                    if not isinstance(item, dict):
+                        code = "missing_result"
+                    elif item.get("coverage_complete") is True:
+                        code = "complete"
+                    else:
+                        candidate = item.get("reason_code")
+                        code = candidate if isinstance(candidate, str) and candidate in allowed else "incomplete_coverage"
+                    stages.append(f"{name}={code}")
+            if not stages:
+                stages = ["scan=incomplete_coverage"]
+            if CommandWrapper._git_hook_config_block_reason(report):
+                stages.append("git_hooks=git_hook_unresolved")
+            return "repository inspection is incomplete (" + "; ".join(stages) + ")"
+        if CommandWrapper._git_hook_config_block_reason(report):
+            return (
+                "Git hook configuration coverage is unresolved "
+                "(git_hooks=git_hook_unresolved)"
+            )
+        return None
+
+    @staticmethod
+    def _git_hook_config_block_reason(report: dict[str, object]) -> bool:
+        """Whether effective hook configuration was not fully established."""
+        fingerprint = report.get("git_hook_config_fingerprint")
+        return not (
+            report.get("git_hook_config_coverage") == "complete"
+            and isinstance(fingerprint, str)
+            and len(fingerprint) == 64
+            and all(character in "0123456789abcdef" for character in fingerprint)
+        )
+
+    @staticmethod
+    def _hook_report_current(
+        report: dict[str, object],
+        repository: Path,
+        argv: Sequence[str],
+    ) -> bool:
+        """Recheck mutable Git config and hook files at the execution boundary."""
+        from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
+
+        try:
+            status, findings, fingerprint, _reason_code, _diagnostics = assess_git_hook_config_coverage_with_reason(
+                repository, argv=tuple(argv),
+            )
+        except Exception:
+            return False
+        return (
+            status == "complete"
+            and report.get("git_hook_config_coverage") == status
+            and report.get("git_hook_findings") == findings
+            and report.get("git_hook_config_fingerprint") == fingerprint
+        )
 
     def _scan_and_warn(self, repo_root: Path) -> None:
         """Compatibility warning helper retained for callers and focused tests."""
@@ -483,6 +750,72 @@ class CommandWrapper:
             print("[LinuxSecMonitor] WARNING: Malware detected in repository", file=sys.stderr)
         if security.findings:
             print(f"[LinuxSecMonitor] WARNING: {len(security.findings)} security findings in repository", file=sys.stderr)
+
+    def _run_fresh_venv_setup(self) -> int:
+        """Run only the fixed venv bootstrap with trusted Python and PATH."""
+        trusted = self.path_manager.resolve_trusted_executable("python3")
+        if trusted is None:
+            print(
+                "[LinuxSecMonitor] Failed to resolve trusted executable for python3",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            completed = subprocess.run(
+                [str(trusted), "-m", "venv", ".venv"],
+                cwd=FRESH_CHECKOUT_ROOT,
+                check=False,
+                shell=False,
+                env={"PATH": FRESH_VENV_SETUP_PATH},
+            )
+            return completed.returncode
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"[LinuxSecMonitor] Failed to create checkout venv: {exc}", file=sys.stderr)
+            return 1
+
+    def _run_fresh_test_install(self) -> int:
+        trusted = self.path_manager.resolve_trusted_executable("python3")
+        if trusted is None:
+            print("[LinuxSecMonitor] BLOCKED: trusted python3 is unavailable", file=sys.stderr)
+            return 1
+        executable = _validated_fresh_venv_python(FRESH_CHECKOUT_ROOT, trusted)
+        if executable is None:
+            print("[LinuxSecMonitor] BLOCKED: fresh checkout venv validation failed", file=sys.stderr)
+            return 1
+        try:
+            completed = subprocess.run(
+                [str(executable), "-m", "pip", "install", ".[test]"],
+                cwd=FRESH_CHECKOUT_ROOT,
+                check=False,
+                shell=False,
+                env={"PATH": FRESH_VENV_SETUP_PATH},
+            )
+            return completed.returncode
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"[LinuxSecMonitor] Failed to install checkout test extra: {exc}", file=sys.stderr)
+            return 1
+
+    def _run_fresh_repository_review(self) -> int:
+        trusted = self.path_manager.resolve_trusted_executable("python3")
+        if trusted is None:
+            print("[LinuxSecMonitor] BLOCKED: trusted python3 is unavailable", file=sys.stderr)
+            return 1
+        executable = _validated_fresh_venv_python(FRESH_CHECKOUT_ROOT, trusted)
+        if executable is None:
+            print("[LinuxSecMonitor] BLOCKED: fresh checkout venv validation failed", file=sys.stderr)
+            return 1
+        try:
+            completed = subprocess.run(
+                [str(executable), "-m", "src.wrapper.diagnostic_repository_review"],
+                cwd=FRESH_CHECKOUT_ROOT,
+                check=False,
+                shell=False,
+                env={"PATH": FRESH_VENV_SETUP_PATH},
+            )
+            return completed.returncode
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"[LinuxSecMonitor] Failed to launch checkout repository review: {exc}", file=sys.stderr)
+            return 1
 
     def _run_command(self, argv: Sequence[str], working_directory: Optional[Path] = None) -> int:
         """Execute command via trusted executable (no shell, resolved cwd)."""
@@ -502,6 +835,11 @@ class CommandWrapper:
             # the same cwd passed to the child; prepend the managed shims to
             # its trusted PATH without reusing the caller's PATH.
             env = build_child_environment(cwd=repo_cwd)
+            if _is_vscode_shell_launcher(argv):
+                # VS Code needs the current desktop session to create its
+                # window. Restore only validated display/session variables,
+                # and only after this exact launch has passed repository review.
+                env.update(build_gui_session_environment())
             env["PATH"] = self.path_manager.ensure_wrapper_dir_in_path(
                 env["PATH"]
             )

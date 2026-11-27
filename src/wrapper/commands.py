@@ -70,8 +70,10 @@ TIER_2_PATTERNS: tuple[CommandPattern, ...] = (
     CommandPattern("cmake", (), Tier.TIER_2_WARN, True),
     CommandPattern("meson", ("setup", "configure", "introspect"), Tier.TIER_2_WARN, True),
     CommandPattern("bazel", ("query", "info", "version", "help"), Tier.TIER_2_WARN, True),
-    CommandPattern("python", (), Tier.TIER_2_WARN, True),
-    CommandPattern("python3", (), Tier.TIER_2_WARN, True),
+    # python/python3: module (-m) and script invocations fall through to default
+    # tier (TIER_2_WARN) so they remain guarded; metadata flags are TIER_3.
+    CommandPattern("python", ("--help", "--version", "help", "version"), Tier.TIER_3_PASSTHROUGH, True),
+    CommandPattern("python3", ("--help", "--version", "help", "version"), Tier.TIER_3_PASSTHROUGH, True),
     CommandPattern("node", (), Tier.TIER_2_WARN, True),
     CommandPattern("deno", (), Tier.TIER_2_WARN, True),
     CommandPattern("bun", (), Tier.TIER_2_WARN, True),
@@ -84,8 +86,10 @@ TIER_2_PATTERNS: tuple[CommandPattern, ...] = (
 TIER_3_PASSTHROUGH_PATTERNS: tuple[CommandPattern, ...] = (
     CommandPattern("git", ("--version", "--help", "version", "help", "config", "init", "add", "rm", "mv", "ls-files", "ls-tree", "rev-parse", "symbolic-ref", "name-rev", "count-objects", "gc", "fsck", "prune", "reflog", "verify-commit", "verify-tag", "archive", "bundle", "daemon", "instaweb", "filter-branch", "replace", "notes", "credential", "credential-cache", "credential-store", "send-pack", "receive-pack", "upload-pack", "upload-archive", "request-pull", "format-patch"), Tier.TIER_3_PASSTHROUGH, True),
     CommandPattern("npm", ("--version", "--help", "version", "help", "ls", "list", "outdated", "audit", "fund", "owner", "pack", "publish", "access", "profile", "team", "org", "token", "whoami", "login", "logout", "adduser", "star", "stars", "view", "search", "docs", "repo", "bugs", "home", "ping", "dist-tag", "deprecate", "unpublish", "cache", "completion", "diff", "explain", "query", "why"), Tier.TIER_3_PASSTHROUGH, True),
-    CommandPattern("python", ("-m", "pip", "-c", "-m pytest", "-m unittest"), Tier.TIER_3_PASSTHROUGH, False),
-    CommandPattern("python3", ("-m", "pip", "-c", "-m pytest", "-m unittest"), Tier.TIER_3_PASSTHROUGH, False),
+    # python/python3: only explicit metadata flags are passthrough; module/script invocations
+    # remain at TIER_2_WARN (default tier) so they are guarded by repository review.
+    CommandPattern("python", ("--help", "--version", "help", "version"), Tier.TIER_3_PASSTHROUGH, False),
+    CommandPattern("python3", ("--help", "--version", "help", "version"), Tier.TIER_3_PASSTHROUGH, False),
 )
 
 
@@ -165,13 +169,18 @@ class CommandClassifier:
         return command_name in SHELL_BUILTINS
 
     def _is_inline_interpreter(self, argv: Sequence[str]) -> bool:
-        """Check if command is an inline interpreter invocation (bash -c, python -c, etc.)."""
+        """Check if command is an inline interpreter invocation (bash -c, sh -c, etc.).
+
+        Python's -c is deliberately excluded: inline code passed to python -c must
+        be guarded by repository review, not bypassed.
+        """
         if len(argv) < 2:
             return False
 
         base_name = Path(argv[0]).name.lower()
-        interpreters = {"bash", "sh", "zsh", "fish", "python", "python3", "python2",
-                        "perl", "ruby", "php", "node", "deno", "bun", "lua", "tclsh"}
+        # python/python3 are excluded; their -c form must be reviewed.
+        interpreters = {"bash", "sh", "zsh", "fish", "perl", "ruby", "php",
+                        "node", "deno", "bun", "lua", "tclsh"}
 
         if base_name not in interpreters:
             return False
@@ -222,6 +231,7 @@ class CommandClassifier:
             "git", "npm", "yarn", "pnpm", "pip", "pip3", "pipx", "poetry",
             "cargo", "go", "make", "cmake", "meson", "bazel", "docker",
             "docker-compose", "podman",
+            "python", "python3",
         }
         if command_name in dangerous_commands:
             return Tier.TIER_2_WARN

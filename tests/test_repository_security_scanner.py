@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,11 +13,57 @@ import pytest
 from scanner import repository_security_scanner as scanner
 
 
+def test_kali_os_release_standard_symlink_uses_fixed_target():
+    link_info = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+
+    assert scanner._os_release_symlink_target(
+        "../usr/lib/os-release", link_info,
+    ) == Path("/usr/lib/os-release")
+
+
+def test_os_release_rejects_unexpected_link_and_untrusted_metadata():
+    trusted_link = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+    for target in ("/etc/passwd", "../../tmp/os-release", "../usr/lib/other"):
+        with pytest.raises(OSError):
+            scanner._os_release_symlink_target(target, trusted_link)
+
+    with pytest.raises(OSError):
+        scanner._os_release_symlink_target(
+            "../usr/lib/os-release",
+            SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=1000),
+        )
+    with pytest.raises(OSError):
+        scanner._os_release_symlink_target(
+            "../usr/lib/os-release",
+            SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0),
+        )
+
+    assert scanner._trusted_root_owned(SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644))
+    assert not scanner._trusted_root_owned(SimpleNamespace(st_uid=1000, st_mode=stat.S_IFREG | 0o644))
+    assert not scanner._trusted_root_owned(SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o664))
+
+
 def _analyze(path: str, content: bytes):
     findings = []
     seen = set()
     error = scanner._analyze_file(path, content, findings, seen)
     return findings, error
+
+
+def scanner_rule_matches(rule_id: str, line: bytes) -> bool:
+    # Keep these test oracles separate from the production rule table so a
+    # broken or removed production pattern cannot define its own expectation.
+    expected_patterns = {
+        "encoded-command-decoding": re.compile(
+            rb"(?im)(?:^|[|;&])\s*base64\s+(?:--decode|-d)\b"
+        ),
+        "obfuscation-base64-exec": re.compile(
+            rb"(?im)base64\s+(?:--decode|-d)\s*\|\s*"
+            rb"(?:python[23]?|perl|ruby|php|node|(?:ba|z|k|da)?sh)\b"
+        ),
+    }
+    pattern = expected_patterns.get(rule_id)
+    return pattern is not None and pattern.search(line) is not None
 
 
 def test_file_metadata_comparison_detects_mode_change_without_ctime_change():
@@ -51,6 +99,252 @@ def test_add_once_deduplicates_repeated_coverage_limitations():
 )
 def test_git_hook_config_parser_reports_redirects_and_malformed_data(config, expected):
     assert scanner._git_hook_config_state(config) == expected
+
+
+def test_valid_git_config_keys_and_quoted_subsections_remain_assessable(tmp_path, monkeypatch):
+    valid = (
+        b'[remote "origin"]\n'
+        b'url = https://example.invalid/repo.git\n'
+        b'fetch = +refs/heads/*:refs/remotes/origin/*\n'
+        b'[branch "main\\\"line"]\n'
+        b'remote = origin\n'
+        b'merge = refs/heads/main\n'
+    )
+    flags = scanner._git_hook_config_analysis(valid)
+    assert flags[:4] == (False, False, False, False)
+    assert flags[4] == ()
+
+    malformed = scanner._git_hook_config_analysis(
+        b'[remote "unterminated]\nurl = https://example.invalid/repo.git\n'
+    )
+    assert malformed[2] is True
+    assert "unsupported_section_form" in malformed[4]
+
+    repository = tmp_path / "repo"
+    local_config = repository / ".git" / "config"
+    monkeypatch.setattr(scanner, "_system_git_config_path", lambda: Path("/etc/gitconfig"))
+    result = scanner._assess_git_hook_config_coverage_with_reason_impl(
+        repository,
+        environ={"HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "true"},
+        config_reader=lambda path: valid if Path(path) == local_config else None,
+        hook_scanner=lambda _root: (True, "f" * 64, []),
+    )
+
+    assert result[0] == "complete"
+    assert result[3] == "complete"
+    assert result[4] == []
+
+
+def test_git_hook_coverage_complete_requires_original_default_hook_review(tmp_path, monkeypatch):
+    repository = tmp_path / "repo"
+    git_dir = repository / ".git"
+    home = tmp_path / "home"
+    git_dir.mkdir(parents=True)
+    home.mkdir()
+    local_config = git_dir / "config"
+    sources = {local_config: b"[core]\nrepositoryformatversion = 0\n"}
+    monkeypatch.setattr(scanner, "_system_git_config_path", lambda: Path("/etc/gitconfig"))
+
+    def read_config(path):
+        return sources.get(Path(path))
+
+    unreviewed = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "true"},
+        config_reader=read_config,
+        hook_scanner=lambda _root: (False, None, []),
+    )
+    assert unreviewed[0] == "incomplete"
+
+    calls = []
+
+    def review_original(root):
+        calls.append(root)
+        return (
+            True,
+            "f" * 64,
+            [{
+                "rule_id": "active-git-hook", "path": ".git/hooks/pre-commit",
+                "severity": "MEDIUM", "line_number": None,
+            }],
+        )
+
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "true"},
+        config_reader=read_config,
+        hook_scanner=review_original,
+    )
+    assert result[0] == "complete"
+    assert calls == [repository.resolve()]
+    assert result[1][0]["path"] == ".git/hooks/pre-commit"
+
+
+def test_git_hook_coverage_linux_checks_established_system_config(tmp_path, monkeypatch):
+    repository = tmp_path / "repo"
+    git_dir = repository / ".git"
+    home = tmp_path / "home"
+    git_dir.mkdir(parents=True)
+    home.mkdir()
+    reads = []
+
+    def read_config(path):
+        path = Path(path)
+        reads.append(path)
+        if path == git_dir / "config":
+            return b"[core]\nrepositoryformatversion = 0\n"
+        return None
+
+    monkeypatch.setattr(scanner.sys, "platform", "linux")
+    monkeypatch.setattr(
+        scanner,
+        "_read_bounded_os_release",
+        lambda: b"ID=kali\n",
+    )
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(home)},
+        config_reader=read_config,
+        hook_scanner=lambda _root: (True, "a" * 64, []),
+    )
+
+    assert result[0] == "complete"
+    assert Path("/etc/gitconfig") in reads
+
+
+def test_git_hook_coverage_is_unavailable_on_unrecognized_platform(tmp_path, monkeypatch):
+    repository = tmp_path / "repo"
+    (repository / ".git").mkdir(parents=True)
+    monkeypatch.setattr(scanner.sys, "platform", "freebsd")
+
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(tmp_path)},
+        config_reader=lambda _path: pytest.fail("unsupported platform must stop before config reads"),
+        hook_scanner=lambda _root: pytest.fail("unsupported platform must stop before hook review"),
+    )
+
+    assert result[0] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("host_platform", "release_data"),
+    [("freebsd", b"ID=freebsd\n"), ("linux", b"ID=fedora\n")],
+)
+def test_git_hook_coverage_is_unavailable_on_unsupported_platform(
+    tmp_path, monkeypatch, host_platform, release_data,
+):
+    repository = tmp_path / "repo"
+    (repository / ".git").mkdir(parents=True)
+    release_reads = []
+    monkeypatch.setattr(scanner.sys, "platform", host_platform)
+
+    def read_os_release(path):
+        release_reads.append(Path(path))
+        return release_data
+
+    monkeypatch.setattr(scanner, "_read_bounded_os_release", lambda: read_os_release(Path("/etc/os-release")))
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(tmp_path)},
+        config_reader=lambda _path: pytest.fail("unsupported platform must stop before config reads"),
+        hook_scanner=lambda _root: pytest.fail("unsupported platform must stop before hook review"),
+    )
+
+    assert result[0] == "unavailable"
+    assert release_reads == ([Path("/etc/os-release")] if host_platform == "linux" else [])
+
+
+@pytest.mark.parametrize(
+    ("local_config", "global_config", "expected"),
+    [
+        (b"[include]\npath = ../extra-config\n", None, "incomplete"),
+        (b"[core]\nrepositoryformatversion = 0\n",
+         b"[core]\nhooksPath = /external/hooks\n", "incomplete"),
+        (b"[extensions]\nworktreeConfig = true\n", None, "unavailable"),
+    ],
+)
+def test_git_hook_coverage_rejects_unchecked_config_sources(
+    tmp_path, local_config, global_config, expected,
+):
+    repository = tmp_path / "repo"
+    git_dir = repository / ".git"
+    home = tmp_path / "home"
+    git_dir.mkdir(parents=True)
+    home.mkdir()
+    sources = {git_dir / "config": local_config}
+    if global_config is not None:
+        sources[home / ".gitconfig"] = global_config
+
+    def read_config(path):
+        return sources.get(Path(path))
+
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "true"},
+        config_reader=read_config,
+    )
+    assert result[0] == expected
+
+
+def test_git_hook_coverage_is_unavailable_for_environment_config_overrides(tmp_path):
+    repository = tmp_path / "repo"
+    (repository / ".git").mkdir(parents=True)
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(tmp_path), "GIT_CONFIG_COUNT": "1"},
+        config_reader=lambda _path: b"[core]\n",
+    )
+    assert result[0] == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (("git", "-c", "core.hooksPath=../../outside", "commit"), "incomplete"),
+        (("git", "-ccore.hooksPath=../../outside", "commit"), "incomplete"),
+        (("git", "--config-env=core.hooksPath=HOOK_PATH", "commit"), "incomplete"),
+        (("git", "--config-env", "core.hooksPath=HOOK_PATH", "commit"), "incomplete"),
+        (("git", "--config-env", "core.hooksPath", "commit"), "unavailable"),
+    ],
+)
+def test_git_command_line_config_cannot_be_missed(tmp_path, argv, expected):
+    repository = tmp_path / "repo"
+    git_dir = repository / ".git"
+    git_dir.mkdir(parents=True)
+
+    def read_config(path):
+        if Path(path) == git_dir / "config":
+            return b"[core]\nrepositoryformatversion = 0\n"
+        return None
+
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        argv=argv,
+        environ={"HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "true"},
+        config_reader=read_config,
+        hook_scanner=lambda _root: pytest.fail("overridden hooks must not be reviewed as complete"),
+    )
+    assert result[0] == expected
+
+
+def test_relative_custom_hook_path_is_not_followed_or_complete(tmp_path):
+    repository = tmp_path / "repo"
+    git_dir = repository / ".git"
+    git_dir.mkdir(parents=True)
+
+    def read_config(path):
+        if Path(path) == git_dir / "config":
+            return b"[core]\nhooksPath = ../../outside/hooks\n"
+        return None
+
+    result = scanner.assess_git_hook_config_coverage(
+        repository,
+        environ={"HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "true"},
+        config_reader=read_config,
+        hook_scanner=lambda _root: pytest.fail("custom hook paths are unsupported"),
+    )
+    assert result[0] == "incomplete"
 
 
 @pytest.mark.parametrize(
@@ -373,17 +667,199 @@ def test_static_scanner_fixture_source_has_no_embedded_detection_samples():
     findings, error = _analyze(__file__, Path(__file__).read_bytes())
 
     assert error is None
-    # The test file itself contains strings that match some detection patterns
-    # (e.g., the rule definitions themselves). Filter out expected matches.
-    unexpected = [
-        f for f in findings
-        if "test_static_scanner" not in f.path
-        and f.rule_id != "obfuscation-base64-exec"
-    ]
-    assert not unexpected, f"Unexpected findings: {unexpected}"
+    source_lines = Path(__file__).read_bytes().splitlines()
+    actual_findings = {
+        (f.rule_id, Path(f.path).name, f.line_number) for f in findings
+    }
+    # Derive the expected line numbers from the positive fixture data itself;
+    # this remains accurate when unrelated edits move the test cases.
+    fixture_ranges = []
+    fixture_tests = (
+        "test_obfuscation_base64_exec_positive",
+        "test_python_dynamic_execution_rule_matches_calls_but_not_re_compile",
+        "test_credential_secret_rule_requires_command_word_boundary",
+    )
+    for test_name in fixture_tests:
+        test_start = next(
+            i for i, line in enumerate(source_lines, 1)
+            if line.startswith(b"def " + test_name.encode() + b"(")
+        )
+        test_end = next(
+            (i for i, line in enumerate(source_lines[test_start:], test_start + 1)
+             if line.startswith(b"def ")),
+            len(source_lines) + 1,
+        )
+        positives_start = next(
+            i for i, line in enumerate(source_lines[test_start:test_end], test_start + 1)
+            if line.strip().startswith((b"positive_cases = [", b"positive_cases = ("))
+        )
+        positives_end = next(
+            i for i, line in enumerate(source_lines[positives_start:], positives_start + 1)
+            if line.strip() in {b"]", b")"}
+        )
+        fixture_ranges.append((positives_start, positives_end))
+    fixture_lines = {
+        (rule_id, Path(__file__).name, line_number)
+        for line_number, line in enumerate(source_lines, 1)
+        if fixture_ranges[0][0] <= line_number <= fixture_ranges[0][1]
+        for rule_id in ("encoded-command-decoding", "obfuscation-base64-exec")
+        if scanner_rule_matches(rule_id, line)
+    }
+    additional_fixture_findings = {
+        finding for finding in actual_findings
+        if finding[0] in {"python-dynamic-execution", "credential-theft-env-secrets"}
+        and any(start <= finding[2] <= end for start, end in fixture_ranges[1:])
+    }
+    assert {item[0] for item in additional_fixture_findings} == {
+        "python-dynamic-execution", "credential-theft-env-secrets",
+    }
+    assert actual_findings == fixture_lines | additional_fixture_findings, (
+        f"Unexpected or missing fixture findings: unexpected={actual_findings - fixture_lines}, "
+        f"missing={fixture_lines - actual_findings}"
+    )
+    # Verify every reported finding's actual source line contains the rule match.
+    for f in findings:
+        if f.rule_id in {"python-dynamic-execution", "credential-theft-env-secrets"}:
+            assert any(start <= f.line_number <= end for start, end in fixture_ranges[1:])
+            continue
+        line_text = source_lines[f.line_number - 1]
+        assert scanner_rule_matches(f.rule_id, line_text), (
+            f"Finding {f.rule_id} at line {f.line_number} has no matching text: {line_text!r}"
+        )
 
 
 @pytest.mark.skipif(os.name != "posix", reason="safe directory-descriptor walk requires POSIX")
+
+
+def test_obfuscation_base64_exec_positive():
+    """Positive tests: base64 decode piped to interpreter should match."""
+    from scanner import repository_security_scanner as scanner
+
+    def _analyze(path, content):
+        findings = []
+        seen = set()
+        error = scanner._analyze_file(path, content, findings, seen)
+        return findings, error
+
+    positive_cases = [
+        (b'base64 -d | python', True),
+        (b'base64 --decode | python3', True),
+        (b'echo "test" | base64 -d | python', True),
+        (b'base64 -d | perl', True),
+        (b'base64 -d | ruby', True),
+        (b'base64 -d | php', True),
+        (b'base64 -d | node', True),
+        (b'base64 -d | bash -c', True),
+        (b'base64 -d | sh', True),
+        (b'base64 -d | zsh', True),
+        (b'base64 -d | ksh', True),
+        (b'base64 -d | dash', True),
+        (b'BASE64 -D | PYTHON', True),
+        (b'Base64 --Decode | Python', True),
+        (b'cat file | base64 -d | python', True),
+    ]
+
+    for content, expected_match in positive_cases:
+        findings, error = _analyze('test_file', content)
+        match_found = any(f.rule_id == 'obfuscation-base64-exec' for f in findings)
+        assert match_found == expected_match, (
+            f"Positive test failed: {content!r} -> matched={match_found} (expected {expected_match})"
+        )
+        if match_found:
+            for finding in findings:
+                if finding.rule_id == 'obfuscation-base64-exec' and finding.line_number is not None:
+                    line_text = content.split(b'\n')[finding.line_number-1] if finding.line_number <= len(content.split(b'\n')) else b''
+                    assert scanner_rule_matches("obfuscation-base64-exec", line_text), (
+                        f"Finding at line {finding.line_number} does not match the test-owned "
+                        f"Base64 execution pattern: {line_text!r}"
+                    )
+                    break
+
+    print("Positive tests passed")
+
+
+def test_obfuscation_base64_exec_negative():
+    """Negative tests: bare interpreter mentions should NOT match."""
+    from pathlib import Path
+    from scanner import repository_security_scanner as scanner
+
+    def _analyze(path, content):
+        findings = []
+        seen = set()
+        error = scanner._analyze_file(path, content, findings, seen)
+        return findings, error
+
+    negative_cases = [
+        (b'python script.py', False),
+        (b'python3 script.py', False),
+        (b'node server.js', False),
+        (b'perl -e "print 1"', False),
+        (b'ruby -e "puts 1"', False),
+        (b'php -r "echo 1"', False),
+        (b'some text with python in it', False),
+        (b'workflow: base64 decode step', False),
+        (b'decoding with base64 and python', False),
+        (b'node.js configuration', False),
+        (b'SHA256 node verification', False),
+        (b'python base64 -d', False),
+        (b'base64 | python', False),
+        (b'base64 -e | python', False),
+        (b'base64 --encode | python', False),
+    ]
+
+    for content, expected_no_match in negative_cases:
+        findings, error = _analyze('test_file', content)
+        match_found = any(f.rule_id == 'obfuscation-base64-exec' for f in findings)
+        assert not match_found, (
+            f"Negative test failed: {content!r} -> matched=True (expected False)"
+        )
+
+    print("Negative tests passed")
+
+
+def test_python_dynamic_execution_rule_matches_calls_but_not_re_compile():
+    positive_cases = (
+        b'eval("value")',
+        b'exec("value")',
+        b'builtins.compile("value=1", "sample.py", "exec")',
+    )
+    for source in positive_cases:
+        findings, error = _analyze("sample.py", source)
+        assert error is None
+        assert any(item.rule_id == "python-dynamic-execution" for item in findings)
+
+    negative_cases = (
+        b'PATTERN = re.compile(r"[A-Za-z]+")',
+        b'compile is mentioned in documentation',
+    )
+    for source in negative_cases:
+        findings, error = _analyze("sample.py", source)
+        assert error is None
+        assert not any(item.rule_id == "python-dynamic-execution" for item in findings)
+
+
+def test_credential_secret_rule_requires_command_word_boundary():
+    positive_cases = (
+        b'env API_KEY=value',
+        b'cat /etc/profile TOKEN',
+        b'printf PASSWORD=value',
+    )
+    for source in positive_cases:
+        findings, error = _analyze("sample.txt", source)
+        assert error is None
+        assert any(item.rule_id == "credential-theft-env-secrets" for item in findings)
+
+    negative_cases = (
+        b'fresh-venv GitHub Actions',
+        b'image-name=Yaktocat GitHub',
+        b'mycat TOKEN',
+    )
+    for source in negative_cases:
+        findings, error = _analyze("sample.txt", source)
+        assert error is None
+        assert not any(item.rule_id == "credential-theft-env-secrets" for item in findings)
+
+
 def test_generated_python_caches_are_excluded_from_static_review_by_default(tmp_path):
     root = tmp_path / "repo"
     cache = root / "tests" / "__pycache__"
@@ -396,13 +872,15 @@ def test_generated_python_caches_are_excluded_from_static_review_by_default(tmp_
 
     result = scanner.scan_repository_security(root)
 
-    assert result.status == "incomplete"
-    assert result.coverage_complete is False
+    # These paths are intentionally outside the default static-review scope,
+    # so their exclusion is recorded but does not create an inspection gap.
+    assert result.status == "completed"
+    assert result.coverage_complete is True
     assert result.files_inspected == 1
     assert result.generated_paths_excluded == 2
     assert result.include_generated is False
     assert not result.findings
-    assert any("excluded from static review" in item for item in result.limitations)
+    assert not result.limitations
     assert "ClamAV scan is not affected" in result.note
     assert result.entries_skipped == 2
     assert {(item["path"], item["reason"]) for item in result.skipped_entry_details} == {

@@ -8,10 +8,12 @@ Git, a shell, a build tool, or a package manager.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,11 +39,12 @@ _RISKY_COMMAND_PATTERNS = (
     # Remote code execution via download and pipe to shell
     ("download-piped-to-shell", re.compile(rb"(?im)\b(?:curl|wget)\b[^\r\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b")),
     # Encoded command decoding (base64, powershell encodedcommand)
-    ("encoded-command-decoding", re.compile(rb"(?im)\b(?:base64\s+(?:--decode|-d)|powershell\s+[^\r\n]*-enc(?:odedcommand)?)\b")),
+    # base64 decode must appear in a command position (start of line or after pipe/semicolon/ampersand)
+    ("encoded-command-decoding", re.compile(rb"(?im)(?:^|[|;&])\s*base64\s+(?:--decode|-d)\b")),
     # Shell evaluation (eval, exec with shell)
     ("shell-evaluation", re.compile(rb"(?im)(?:\beval\s+\$\(|\beval\s+\"\$\(|\bexec\s*\(\s*['\"](?:sh|bash)\b)")),
     # Python dynamic execution (eval, exec, compile)
-    ("python-dynamic-execution", re.compile(rb"(?im)\b(?:eval|exec|compile)\s*\([^)]*[\"'][^\"']*[\"'][^)]*\)")),
+    ("python-dynamic-execution", re.compile(rb"(?im)(?:\beval\s*\(|\bexec\s*\(|(?<!re\.)\bcompile\s*\()[^)]*[\"'][^\"']*[\"'][^)]*\)")),
     # Nested shell execution (bash -c, sh -c, /bin/sh -c)
     ("nested-shell-execution", re.compile(rb"(?im)\b(?:ba|z|k|da)?sh\s+-c\s+")),
     # Remote execution via curl/wget with direct interpreter execution
@@ -59,13 +62,17 @@ _RISKY_COMMAND_PATTERNS = (
     # Credential theft: browser credentials
     ("credential-theft-browser", re.compile(rb"(?im)(?:sqlite3|cat|cp)\b[^\r\n]*(?:~?/?(?:\.mozilla|google-chrome|chromium|firefox|brave)/[^/]*(?:logins|signons|key4)\.db|Login\s*Data|Web\s*Data)")),
     # Credential theft: environment tokens/secrets
-    ("credential-theft-env-secrets", re.compile(rb"(?im)(?:echo|printf|cat|env)\b[^\r\n]*(?:AWS|GITHUB|GITLAB|DOCKER|NPM|PYPI|HEROKU|AZURE|GCLOUD|KUBECONFIG|SSH|JWT|TOKEN|SECRET|PASSWORD|API_KEY)\b")),
+    ("credential-theft-env-secrets", re.compile(rb"(?im)\b(?:echo|printf|cat|env)\b[^\r\n]*(?:AWS|GITHUB|GITLAB|DOCKER|NPM|PYPI|HEROKU|AZURE|GCLOUD|KUBECONFIG|SSH|JWT|TOKEN|SECRET|PASSWORD|API_KEY)\b")),
     # Destructive behavior: recursive deletion
     ("destructive-recursive-deletion", re.compile(rb"(?im)\brm\s+-(?:r|R)(?:f|F)?\s+/")),
     # Destructive behavior: disk/device overwrite
     ("destructive-disk-overwrite", re.compile(rb"(?im)(?:dd\s+(?:if|of)=/(?:dev|proc)|mkfs|fdisk|parted|shred|wipefs)")),
-    # Obfuscation: base64 decode followed by execution
-    ("obfuscation-base64-exec", re.compile(rb"(?im)(?:base64\s+(?:--decode|-d)\s*\|\s*(?:ba|z|k|da)?sh|python[23]?|perl|ruby|php|node)")),
+    # Obfuscation: base64 decode piped to a shell/interpreter for execution.
+    # The interpreter must be the *target* of the decode pipeline; bare
+    # interpreter names (python, node, ...) must not match on their own.
+    ("obfuscation-base64-exec", re.compile(
+        rb"(?im)base64\s+(?:--decode|-d)\s*\|\s*(?:python[23]?|perl|ruby|php|node|(?:ba|z|k|da)?sh)"
+    )),
     # Obfuscation: encoded payloads (hex, octal, escaped)
     ("obfuscation-encoded-payload", re.compile(rb"(?im)(?:\\\\x[0-9a-f]{2}|\\\\u[0-9a-f]{4}|\\\\o[0-7]{3}){4,}")),
     # Supply-chain: suspicious install hooks (pip, npm, cargo, etc.)
@@ -99,6 +106,11 @@ class RepositorySecurityFinding:
     evidence: str
     explanation: str
     line_number: int | None = None
+    file_sha256: str | None = None
+    start_byte: int | None = None
+    end_byte: int | None = None
+    start_line: int | None = None
+    end_line: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         result: dict[str, object] = {
@@ -110,6 +122,16 @@ class RepositorySecurityFinding:
         }
         if self.line_number is not None:
             result["line_number"] = self.line_number
+        if self.file_sha256 is not None:
+            result["file_sha256"] = self.file_sha256
+        if self.start_byte is not None:
+            result["start_byte"] = self.start_byte
+        if self.end_byte is not None:
+            result["end_byte"] = self.end_byte
+        if self.start_line is not None:
+            result["start_line"] = self.start_line
+        if self.end_line is not None:
+            result["end_line"] = self.end_line
         return result
 
 
@@ -259,56 +281,688 @@ def _git_hook_config_state(data: bytes) -> tuple[bool, bool, bool]:
     settings that can redirect hook lookup. It never resolves includes or
     expands paths; those cases are surfaced as coverage limitations.
     """
+    hooks_path, has_include, malformed, _worktree_setting = _git_hook_config_details(data)
+    return hooks_path, has_include, malformed
+
+
+def _git_hook_config_details(data: bytes) -> tuple[bool, bool, bool, bool]:
+    """Return relevant config flags, including worktree-config activation."""
+    hooks_path, has_include, malformed, worktree_config, _categories = (
+        _git_hook_config_analysis(data)
+    )
+    return hooks_path, has_include, malformed, worktree_config
+
+
+def _git_hook_config_analysis(
+    data: bytes,
+) -> tuple[bool, bool, bool, bool, tuple[str, ...]]:
+    """Parse supported config constructs and classify unsupported syntax safely."""
     section: bytes | None = None
     custom_hooks_path = False
     has_include = False
     malformed = False
-    section_pattern = re.compile(
-        rb'^\[\s*([A-Za-z][A-Za-z0-9.-]*)(?:\s+[^\]]*)?\s*\]$'
+    worktree_config_setting = False
+    syntax_categories: set[str] = set()
+    section_pattern = re.compile(rb'^\[\s*([A-Za-z][A-Za-z0-9.-]*)\s*\]$')
+    subsection_pattern = re.compile(
+        rb'^\[\s*([A-Za-z][A-Za-z0-9.-]*)\s+"(?:[^"\\\r\n\x00]|\\[^\r\n\x00])*"\s*\]$'
+    )
+    include_if_pattern = re.compile(
+        rb'^\[\s*includeIf\s+"[^"\\\r\n]*"\s*\]$', re.IGNORECASE,
     )
     for raw_line in data.splitlines():
         line = raw_line.strip()
         if not line or line.startswith((b"#", b";")):
             continue
         if line.startswith(b"["):
+            include_match = include_if_pattern.fullmatch(line)
             match = section_pattern.fullmatch(line)
-            if match is None:
+            subsection_match = subsection_pattern.fullmatch(line)
+            if include_match is not None:
+                section = b"includeif"
+                has_include = True
+            elif subsection_match is not None:
+                section = subsection_match.group(1).lower()
+                if section == b"includeif":
+                    has_include = True
+            elif match is None:
                 malformed = True
+                syntax_categories.add("unsupported_section_form")
                 section = None
             else:
                 section = match.group(1).lower()
             continue
         if section is None:
             malformed = True
+            syntax_categories.add("unsupported_key_form")
             continue
-        key, separator, _value = line.partition(b"=")
-        if not separator:
-            # Git config permits valueless boolean keys. They cannot name a
-            # hooksPath or include target, so they need no special handling.
-            continue
+        key, separator, value = line.partition(b"=")
         key = key.strip().lower()
+        if not re.fullmatch(rb"[a-z][a-z0-9-]*", key):
+            malformed = True
+            syntax_categories.add("unsupported_key_form")
+            continue
+        if separator:
+            value_categories: set[str] = set()
+            if b'"' in value:
+                value_categories.add("unsupported_value_quoting")
+            if b"\\" in value:
+                value_categories.add("unsupported_value_escape")
+            if b"#" in value or b";" in value:
+                value_categories.add("unsupported_comment_form")
+            syntax_categories.update(value_categories)
+        if separator and value_categories:
+            # These constructs require fuller Git-config parsing; do not claim
+            # coverage when the parser cannot resolve them.
+            malformed = True
         if section == b"core" and key == b"hookspath":
             custom_hooks_path = True
-        elif section in {b"include", b"includeif"} and key == b"path":
+        elif separator and section in {b"include", b"includeif"} and key == b"path":
             has_include = True
-    return custom_hooks_path, has_include, malformed
+        elif section == b"extensions" and key == b"worktreeconfig":
+            # Even false or malformed values are treated conservatively: the
+            # corresponding worktree source must be established separately.
+            worktree_config_setting = True
+        elif not separator:
+            # Other Git boolean keys can be valueless.
+            continue
+    return (
+        custom_hooks_path, has_include, malformed, worktree_config_setting,
+        tuple(sorted(syntax_categories)),
+    )
+
+
+def _trusted_root_owned(info: os.stat_result) -> bool:
+    """Require trusted system configuration entries to be root-owned and non-writable."""
+    return info.st_uid == 0 and stat.S_IMODE(info.st_mode) & 0o022 == 0
+
+
+def _read_bounded_config_file(
+    path: Path, *, require_root_owned: bool = False,
+) -> bytes | None:
+    """Read one regular config file through no-follow directory descriptors."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise OSError("configuration path is not a safe absolute path")
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        directory_flags |= os.O_CLOEXEC
+    directory_fd = os.open("/", directory_flags)
+    try:
+        for component in path.parts[1:-1]:
+            try:
+                before = os.stat(component, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISDIR(before.st_mode):
+                raise OSError("configuration parent is not a real directory")
+            if require_root_owned and not _trusted_root_owned(before):
+                raise OSError("configuration parent is not trusted")
+            next_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+            opened = os.fstat(next_fd)
+            if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                os.close(next_fd)
+                raise OSError("configuration parent changed during open")
+            os.close(directory_fd)
+            directory_fd = next_fd
+
+        name = path.parts[-1]
+        try:
+            before_file = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(before_file.st_mode) or before_file.st_size > MAX_GIT_CONFIG_BYTES:
+            raise OSError("configuration file is not a bounded regular file")
+        if require_root_owned and not _trusted_root_owned(before_file):
+            raise OSError("configuration file is not trusted")
+
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) \
+            | getattr(os, "O_NONBLOCK", 0)
+        file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+        try:
+            opened_file = os.fstat(file_fd)
+            chunks: list[bytes] = []
+            size = 0
+            while size <= MAX_GIT_CONFIG_BYTES:
+                chunk = os.read(file_fd, min(READ_CHUNK_BYTES, MAX_GIT_CONFIG_BYTES + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            after_file = os.fstat(file_fd)
+            named_file = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if (
+                size > MAX_GIT_CONFIG_BYTES
+                or not _same_file_metadata(before_file, opened_file)
+                or not _same_file_metadata(opened_file, after_file)
+                or not _same_file_metadata(opened_file, named_file)
+            ):
+                raise OSError("configuration file changed or exceeded its limit")
+            return b"".join(chunks)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _os_release_symlink_target(
+    link_target: str, link_info: os.stat_result | None = None,
+) -> Path:
+    """Resolve only the documented Kali/Debian /etc/os-release link target."""
+    if (
+        link_target != "../usr/lib/os-release"
+        or (link_info is not None and (
+            not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != 0
+        ))
+    ):
+        raise OSError("unsupported os-release symlink target")
+    return Path("/usr/lib/os-release")
+
+
+def _read_bounded_os_release() -> bytes | None:
+    """Read os-release as a trusted regular file or its one fixed system link."""
+    etc_fd = os.open(
+        "/etc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+    try:
+        etc_info = os.fstat(etc_fd)
+        if not _trusted_root_owned(etc_info):
+            raise OSError("system configuration directory is not trusted")
+        try:
+            before = os.stat("os-release", dir_fd=etc_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(before.st_mode):
+            target = _os_release_symlink_target(
+                os.readlink("os-release", dir_fd=etc_fd), before,
+            )
+            contents = _read_bounded_config_file(target, require_root_owned=True)
+            after = os.stat("os-release", dir_fd=etc_fd, follow_symlinks=False)
+            if (
+                not _same_file_metadata(before, after)
+                or os.readlink("os-release", dir_fd=etc_fd) != "../usr/lib/os-release"
+            ):
+                raise OSError("os-release symlink changed during read")
+            return contents
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("os-release is not a regular file")
+        return _read_bounded_config_file(
+            Path("/etc/os-release"), require_root_owned=True,
+        )
+    finally:
+        os.close(etc_fd)
+
+
+def _scan_default_git_hooks(repository: Path) -> tuple[bool, str | None, list[dict[str, object]]]:
+    """Review only the original repository's default hooks directory safely."""
+    if not _supports_safe_walk():
+        return False, None, []
+
+    root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    hasher = hashlib.sha256()
+    findings: list[RepositorySecurityFinding] = []
+    seen: set[tuple[str, str, int | None]] = set()
+    started = time.monotonic()
+    files_seen = directories_seen = bytes_seen = 0
+
+    try:
+        root_stat = repository.lstat()
+        if not stat.S_ISDIR(root_stat.st_mode) or stat.S_ISLNK(root_stat.st_mode):
+            return False, None, []
+        root_fd = os.open(repository, root_flags)
+    except OSError:
+        return False, None, []
+
+    try:
+        opened_root = os.fstat(root_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != (root_stat.st_dev, root_stat.st_ino):
+            return False, None, []
+        try:
+            git_stat = os.stat(".git", dir_fd=root_fd, follow_symlinks=False)
+        except OSError:
+            return False, None, []
+        if not stat.S_ISDIR(git_stat.st_mode):
+            return False, None, []
+        git_fd = os.open(".git", directory_flags, dir_fd=root_fd)
+        try:
+            opened_git = os.fstat(git_fd)
+            if (opened_git.st_dev, opened_git.st_ino) != (git_stat.st_dev, git_stat.st_ino):
+                return False, None, []
+            try:
+                hooks_stat = os.stat("hooks", dir_fd=git_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                try:
+                    os.stat("hooks", dir_fd=git_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False, None, []
+                else:
+                    return False, None, []
+                hasher.update(b"default-hooks-absent\0")
+                return True, hasher.hexdigest(), []
+            except OSError:
+                return False, None, []
+            if not stat.S_ISDIR(hooks_stat.st_mode):
+                return False, None, []
+            hooks_fd = os.open("hooks", directory_flags, dir_fd=git_fd)
+            try:
+                opened_hooks = os.fstat(hooks_fd)
+                if (opened_hooks.st_dev, opened_hooks.st_ino) != (hooks_stat.st_dev, hooks_stat.st_ino):
+                    return False, None, []
+
+                def walk(directory_fd: int, relative: tuple[str, ...], depth: int) -> bool:
+                    nonlocal files_seen, directories_seen, bytes_seen
+                    if depth > MAX_DIRECTORY_DEPTH or time.monotonic() - started > MAX_SCAN_SECONDS:
+                        return False
+                    try:
+                        before = os.fstat(directory_fd)
+                        names = sorted(os.listdir(directory_fd))
+                    except OSError:
+                        return False
+                    if len(names) > MAX_DIRECTORY_ENTRIES:
+                        return False
+                    directory_path = ".git/hooks/" + "/".join(relative)
+                    hasher.update(b"directory\0" + directory_path.encode("utf-8", "surrogateescape") + b"\0")
+                    hasher.update(str(before.st_mode & 0o7777).encode("ascii") + b"\0")
+                    for name in names:
+                        if time.monotonic() - started > MAX_SCAN_SECONDS:
+                            return False
+                        rel_parts = (*relative, name)
+                        rel_path = ".git/hooks/" + "/".join(rel_parts)
+                        try:
+                            entry_stat = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        except OSError:
+                            return False
+                        hasher.update(rel_path.encode("utf-8", "surrogateescape") + b"\0")
+                        hasher.update(str(entry_stat.st_mode & 0o7777).encode("ascii") + b"\0")
+                        if stat.S_ISDIR(entry_stat.st_mode):
+                            directories_seen += 1
+                            if directories_seen > MAX_DIRECTORIES:
+                                return False
+                            child_fd = os.open(name, directory_flags, dir_fd=directory_fd)
+                            try:
+                                opened = os.fstat(child_fd)
+                                if (opened.st_dev, opened.st_ino) != (entry_stat.st_dev, entry_stat.st_ino):
+                                    return False
+                                if not walk(child_fd, rel_parts, depth + 1):
+                                    return False
+                                after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                                if (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
+                                    return False
+                            finally:
+                                os.close(child_fd)
+                            continue
+                        files_seen += 1
+                        if files_seen > MAX_FILES or not stat.S_ISREG(entry_stat.st_mode):
+                            return False
+                        if entry_stat.st_size < 0 or entry_stat.st_size > MAX_FILE_BYTES:
+                            return False
+                        if bytes_seen + entry_stat.st_size > MAX_TOTAL_BYTES:
+                            return False
+                        descriptor = os.open(name, file_flags, dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(descriptor)
+                            chunks: list[bytes] = []
+                            size = 0
+                            while size <= MAX_FILE_BYTES:
+                                chunk = os.read(descriptor, min(READ_CHUNK_BYTES, MAX_FILE_BYTES + 1 - size))
+                                if not chunk:
+                                    break
+                                chunks.append(chunk)
+                                size += len(chunk)
+                            data = b"".join(chunks)
+                            after = os.fstat(descriptor)
+                            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                            if (
+                                size > MAX_FILE_BYTES
+                                or not _same_file_metadata(entry_stat, opened)
+                                or not _same_file_metadata(opened, after)
+                                or not _same_file_metadata(opened, named)
+                            ):
+                                return False
+                            bytes_seen += size
+                            hasher.update(data)
+                            parse_error = _analyze_file(rel_path, data, findings, seen)
+                            if parse_error:
+                                return False
+                            if (
+                                Path(name).name in _GIT_HOOK_NAMES
+                                and bool(opened.st_mode & 0o111)
+                            ):
+                                _finding(
+                                    findings, seen, "active-git-hook", "medium", rel_path,
+                                    "Executable file uses a standard Git hook name",
+                                    "Git may execute this hook during matching operations. Review it before using Git with this repository; the scanner did not execute it.",
+                                    file_sha256=hashlib.sha256(data).hexdigest(),
+                                )
+                        finally:
+                            os.close(descriptor)
+                    after_directory = os.fstat(directory_fd)
+                    return _same_file_metadata(before, after_directory)
+
+                hasher.update(b"default-hooks-present\0")
+                if not walk(hooks_fd, (), 0):
+                    return False, None, []
+                after_hooks = os.fstat(hooks_fd)
+                named_hooks = os.stat("hooks", dir_fd=git_fd, follow_symlinks=False)
+                if not _same_file_metadata(opened_hooks, after_hooks) or not _same_file_metadata(opened_hooks, named_hooks):
+                    return False, None, []
+            finally:
+                os.close(hooks_fd)
+        finally:
+            os.close(git_fd)
+    except OSError:
+        return False, None, []
+    finally:
+        os.close(root_fd)
+
+    findings.sort(key=lambda item: (item.path, item.rule_id, item.line_number or 0))
+    return True, hasher.hexdigest(), [item.to_dict() for item in findings]
+
+
+def _system_git_config_path() -> Path | None:
+    """Return the system Git config path only for identified supported distros."""
+    if sys.platform != "linux":
+        return None
+    try:
+        release_data = _read_bounded_os_release()
+        if release_data is None:
+            return None
+        release_text = release_data.decode("utf-8")
+    except Exception:
+        return None
+
+    distro_id: str | None = None
+    for raw_line in release_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("ID="):
+            if distro_id is not None:
+                return None
+            value = line[3:]
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+                value = value[1:-1]
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+                return None
+            distro_id = value.casefold()
+        elif line.startswith("ID") and (len(line) == 2 or line[2].isspace()):
+            # Do not accept ambiguous or malformed spellings of the ID field.
+            return None
+
+    if distro_id not in {"debian", "ubuntu", "kali"}:
+        return None
+    return Path("/etc/gitconfig")
+
+
+def _assess_git_hook_config_coverage_with_reason_impl(
+    repository: str | Path,
+    *,
+    argv: tuple[str, ...] | list[str] = (),
+    environ: dict[str, str] | None = None,
+    config_reader=None,
+    hook_scanner=None,
+) -> tuple[str, list[dict[str, object]], str | None, str, list[dict[str, str]]]:
+    """Conservatively assess whether effective Git hook config was covered.
+
+    ``complete`` is returned only when local, system, and global config
+    sources were safely established and parsed, with no includes, worktree
+    config, custom hooksPath, or relevant Git environment overrides.
+    """
+    reader = config_reader or _read_bounded_config_file
+    scanner = hook_scanner or _scan_default_git_hooks
+    environment = os.environ if environ is None else environ
+    environment_snapshot = {
+        key: value for key, value in environment.items()
+        if key.startswith("GIT_CONFIG") or key in {"HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
+    }
+
+    def unavailable(
+        reason: str, diagnostics: list[dict[str, str]] | None = None,
+    ) -> tuple[str, list[dict[str, object]], str | None, str, list[dict[str, str]]]:
+        return "unavailable", [], None, reason, diagnostics or []
+
+    def incomplete(reason: str) -> tuple[str, list[dict[str, object]], str | None, str, list[dict[str, str]]]:
+        return "incomplete", [], None, reason, []
+
+    # Do not interpret a missing /etc/gitconfig as proof of absent system
+    # configuration unless the host is an identified supported distro.
+    if _system_git_config_path() is None:
+        return unavailable("host_config_unavailable")
+
+    command_config = _git_command_config_override(argv)
+    if command_config == "unavailable":
+        return unavailable("git_command_config_unavailable")
+    if command_config == "incomplete":
+        return incomplete("git_command_config_unresolved")
+
+    unsupported_environment = {
+        "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
+        "GIT_COMMON_DIR", "GIT_WORK_TREE",
+    }
+    if any(key in environment for key in unsupported_environment) or any(
+        key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) for key in environment
+    ):
+        return unavailable("git_environment_override")
+
+    no_system = environment.get("GIT_CONFIG_NOSYSTEM", "").strip().lower()
+    if no_system not in {"", "0", "false", "no", "off", "1", "true", "yes", "on"}:
+        return unavailable("git_config_nosystem_invalid")
+
+    try:
+        root = Path(repository).expanduser().resolve(strict=False)
+        local_config = reader(root / ".git" / "config")
+        if local_config is None:
+            return unavailable("local_config_unavailable")
+
+        local_path = root / ".git" / "config"
+        source_snapshots = [("repository-local", local_path, local_config)]
+        if no_system not in {"1", "true", "yes", "on"}:
+            system_path = _system_git_config_path()
+            if system_path is None:
+                return unavailable("system_config_unavailable")
+            system_config = reader(system_path)
+            source_snapshots.append(("system", system_path, system_config))
+
+        home_value = environment.get("HOME") or str(Path.home())
+        home = Path(home_value)
+        if not home.is_absolute():
+            return unavailable("git_home_unavailable")
+        xdg_value = environment.get("XDG_CONFIG_HOME")
+        xdg = Path(xdg_value) if xdg_value else home / ".config"
+        if not xdg.is_absolute():
+            return unavailable("git_xdg_config_unavailable")
+        global_paths = (
+            ("global-home", home / ".gitconfig"),
+            ("global-xdg", xdg / "git" / "config"),
+        )
+        for label, global_path in global_paths:
+            global_config = reader(global_path)
+            source_snapshots.append((label, global_path, global_config))
+
+        has_unresolved_source = False
+        source_labels = {
+            "repository-local": "local",
+            "system": "system",
+            "global-home": "home-global",
+            "global-xdg": "XDG-global",
+        }
+        syntax_diagnostics: list[dict[str, str]] = []
+        for source_name, _source_path, config_data in source_snapshots:
+            if config_data is None:
+                continue
+            (hooks_path, has_include, malformed, worktree_config,
+             syntax_categories) = _git_hook_config_analysis(config_data)
+            if malformed:
+                categories = syntax_categories or ("unsupported_syntax_unknown",)
+                for category in categories:
+                    syntax_diagnostics.append({
+                        "source": source_labels[source_name],
+                        "outcome": "unsupported_syntax",
+                        "syntax_category": category,
+                    })
+            if worktree_config:
+                syntax_diagnostics.append({
+                    "source": source_labels[source_name],
+                    "outcome": "worktree_config_present",
+                    "syntax_category": "worktree_config_setting",
+                })
+            if hooks_path or has_include:
+                has_unresolved_source = True
+        if syntax_diagnostics:
+            return unavailable("config_syntax_unsupported", syntax_diagnostics)
+        if has_unresolved_source:
+            return incomplete("hook_config_redirect_unresolved")
+
+        # Review default hooks on the original repository; the normal scan
+        # snapshot excludes .git and cannot prove that this directory was read.
+        hooks_reviewed, hook_fingerprint, hook_findings = scanner(root)
+        if hooks_reviewed is not True or not isinstance(hook_fingerprint, str):
+            return incomplete("default_hook_review_incomplete")
+        if any(reader(path) != contents for _label, path, contents in source_snapshots):
+            return incomplete("config_changed_during_assessment")
+        current_relevant_environment = {
+            key: value for key, value in environment.items()
+            if key.startswith("GIT_CONFIG") or key in {"HOME", "XDG_CONFIG_HOME", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"}
+        }
+        if current_relevant_environment != environment_snapshot:
+            return incomplete("environment_changed_during_assessment")
+        fingerprint = hashlib.sha256()
+        for label, config_path, config_data in source_snapshots:
+            fingerprint.update(label.encode("utf-8", "surrogateescape") + b"\0")
+            fingerprint.update(str(config_path).encode("utf-8", "surrogateescape") + b"\0")
+            if config_data is None:
+                fingerprint.update(b"absent\0")
+            else:
+                fingerprint.update(b"present\0" + config_data + b"\0")
+        fingerprint.update(hook_fingerprint.encode("ascii"))
+        return "complete", hook_findings, fingerprint.hexdigest(), "complete", []
+    except Exception:
+        return unavailable("assessment_error")
+
+
+def assess_git_hook_config_coverage(
+    repository: str | Path,
+    *,
+    argv: tuple[str, ...] | list[str] = (),
+    environ: dict[str, str] | None = None,
+    config_reader=None,
+    hook_scanner=None,
+) -> tuple[str, list[dict[str, object]], str | None]:
+    """Compatibility result for callers that need coverage but not its code."""
+    status, findings, fingerprint, _reason_code, _diagnostics = assess_git_hook_config_coverage_with_reason(
+        repository, argv=argv, environ=environ,
+        config_reader=config_reader, hook_scanner=hook_scanner,
+    )
+    return status, findings, fingerprint
+
+
+def assess_git_hook_config_coverage_with_reason(
+    repository: str | Path,
+    *,
+    argv: tuple[str, ...] | list[str] = (),
+    environ: dict[str, str] | None = None,
+    config_reader=None,
+    hook_scanner=None,
+) -> tuple[str, list[dict[str, object]], str | None, str, list[dict[str, str]]]:
+    """Return coverage plus its fixed, privacy-safe reason code."""
+    return _assess_git_hook_config_coverage_with_reason_impl(
+        repository, argv=argv, environ=environ,
+        config_reader=config_reader, hook_scanner=hook_scanner,
+    )
+
+
+def _git_command_config_override(argv: tuple[str, ...] | list[str]) -> str:
+    """Classify leading Git config options without executing Git."""
+    args = list(argv)
+    if not args or Path(args[0]).name.casefold() != "git":
+        return "none"
+
+    index = 1
+    flags_without_values = {
+        "--no-pager", "--paginate", "--no-replace-objects", "--literal-pathspecs",
+        "--no-optional-locks", "--no-lazy-fetch", "--no-advice", "--bare", "-p", "-P",
+    }
+    repository_overrides = {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            return "none"
+        if token in {"-c", "--config-env"}:
+            if index + 1 >= len(args):
+                return "unavailable"
+            argument = args[index + 1]
+            if token == "-c":
+                key, separator, _value = argument.partition("=")
+            else:
+                key, separator, variable = argument.partition("=")
+                if not separator or not variable:
+                    return "unavailable"
+            if not separator or not key:
+                return "unavailable"
+            return "incomplete"
+        if token.startswith("--config-env="):
+            assignment = token[len("--config-env="):]
+            key, separator, variable = assignment.partition("=")
+            if not separator or not key or not variable:
+                return "unavailable"
+            return "incomplete"
+        if token.startswith("-c") and token != "-c":
+            assignment = token[2:]
+            key, separator, _value = assignment.partition("=")
+            if not separator or not key:
+                return "unavailable"
+            return "incomplete"
+        if token in repository_overrides or any(
+            token.startswith(option + "=") for option in repository_overrides if option.startswith("--")
+        ) or (token.startswith("-C") and token != "-C"):
+            return "unavailable"
+        if token in flags_without_values:
+            index += 1
+            continue
+        if token.startswith("-"):
+            # Unknown leading Git options can alter config/repository
+            # selection. Stop before they are misclassified as commands.
+            return "unavailable"
+        break
+    return "none"
 
 
 def _finding(
     findings: list[RepositorySecurityFinding],
-    seen: set[tuple[str, str, str]],
+    seen: set[tuple[str, str, int | None]],
     rule_id: str,
     severity: str,
     path: str,
     evidence: str,
     explanation: str,
     line_number: int | None = None,
+    *,
+    file_sha256: str | None = None,
+    match_span: tuple[int, int] | None = None,
+    match_lines: tuple[int, int] | None = None,
 ) -> None:
-    key = (rule_id, path, evidence)
+    key = (rule_id, path, line_number)
     if key not in seen:
         seen.add(key)
+        start_byte = end_byte = start_line = end_line = None
+        if match_span is not None:
+            start_byte, end_byte = match_span
+            if start_byte < 0 or end_byte < start_byte:
+                start_byte = end_byte = None
+            elif match_lines is not None:
+                start_line, end_line = match_lines
+        if start_line is None and line_number is not None:
+            start_line = end_line = line_number
         findings.append(RepositorySecurityFinding(
             rule_id, severity, path, evidence, explanation, line_number,
+            file_sha256, start_byte, end_byte, start_line, end_line,
         ))
 
 
@@ -319,82 +973,104 @@ def _analyze_file(
     seen: set[tuple[str, str, str]],
 ) -> str | None:
     """Add review findings for one bounded file; return parse error if any."""
+    file_sha256 = hashlib.sha256(data).hexdigest()
+
+    def record(
+        rule_id: str,
+        severity: str,
+        evidence: str,
+        explanation: str,
+        line_number: int | None = None,
+        match_span: tuple[int, int] | None = None,
+    ) -> None:
+        match_lines = None
+        if match_span is not None:
+            start, end = match_span
+            match_lines = (
+                _line_number(data, start),
+                _line_number(data, max(start, end - 1)),
+            )
+        _finding(
+            findings, seen, rule_id, severity, path, evidence, explanation,
+            line_number, file_sha256=file_sha256, match_span=match_span,
+            match_lines=match_lines,
+        )
+
     private_key_match = _PRIVATE_KEY.search(data)
     if private_key_match:
-        _finding(findings, seen, "private-key-material", "high", path,
+        record("private-key-material", "high",
                  "private-key header found; key material redacted",
                  "A private-key marker appears in this file. Verify whether it is a test fixture or exposed credential and rotate real secrets.",
-                 _line_number(data, private_key_match.start()))
+                 _line_number(data, private_key_match.start()), private_key_match.span())
     for label, pattern in _TOKEN_PATTERNS:
         token_match = pattern.search(data)
         if token_match:
-            _finding(findings, seen, "token-like-value", "high", path,
+            record("token-like-value", "high",
                      f"{label}; matched value redacted",
                      "A token-shaped value was found. The value is intentionally omitted from the report; verify and rotate it if genuine.",
-                     _line_number(data, token_match.start()))
+                     _line_number(data, token_match.start()), token_match.span())
 
     url_match = _URL_DEPENDENCY.search(data)
     if url_match and Path(path).name.lower() in {
         "requirements.txt", "pyproject.toml", "pipfile", "cargo.toml", "go.mod",
     }:
-        _finding(findings, seen, "external-dependency-source", "medium", path,
+        record("external-dependency-source", "medium",
                  "direct URL, VCS, or editable dependency reference found",
                  "Review the source, pinning, and integrity of dependencies fetched directly from URLs or version-control systems.",
-                 _line_number(data, url_match.start()))
+                 _line_number(data, url_match.start()), url_match.span())
 
     command_data = _mask_shell_comment_only_lines(path, data)
     for rule_id, pattern in _RISKY_COMMAND_PATTERNS:
-        command_match = pattern.search(command_data)
-        if command_match:
-            _finding(findings, seen, rule_id, "high", path,
+        for command_match in pattern.finditer(command_data):
+            record(rule_id, "high",
                      f"static rule matched: {rule_id}",
                      "This command pattern can download or execute code, alter privileges, or make destructive changes. Review the exact context before running the repository.",
-                     _line_number(command_data, command_match.start()))
+                     _line_number(command_data, command_match.start()), command_match.span())
 
     filename = Path(path).name.lower()
     if filename == "package.json":
         try:
             manifest = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            _finding(findings, seen, "malformed-package-manifest", "medium", path,
+            record("malformed-package-manifest", "medium",
                      "package.json could not be parsed",
                      "The manifest is malformed or not UTF-8; lifecycle configuration could not be reviewed.")
             return f"Could not parse {path}: {type(exc).__name__}"
         if not isinstance(manifest, dict):
-            _finding(findings, seen, "malformed-package-manifest", "medium", path,
+            record("malformed-package-manifest", "medium",
                      "package.json top-level value is not an object",
                      "The manifest structure is invalid; lifecycle configuration could not be reviewed.")
             return f"Could not review {path}: top-level JSON value is not an object"
 
         scripts = manifest.get("scripts")
         if "scripts" in manifest and not isinstance(scripts, dict):
-            _finding(findings, seen, "malformed-package-manifest", "medium", path,
+            record("malformed-package-manifest", "medium",
                      "package.json scripts value is not an object",
                      "Lifecycle configuration has an invalid structure and could not be reviewed.")
             return f"Could not review {path}: scripts value is not an object"
         if isinstance(scripts, dict):
             if any(not isinstance(script, str) for script in scripts.values()):
-                _finding(findings, seen, "malformed-package-manifest", "medium", path,
+                record("malformed-package-manifest", "medium",
                          "package.json contains a non-string script value",
                          "One or more script values have an invalid structure; lifecycle configuration could not be fully reviewed.")
                 return f"Could not review {path}: script values must be strings"
             for key in _LIFECYCLE_KEYS:
                 script = scripts.get(key)
                 if isinstance(script, str) and script.strip():
-                    _finding(findings, seen, "package-lifecycle-script", "medium", path,
+                    record("package-lifecycle-script", "medium",
                              f"scripts.{key} is configured; command omitted",
                              "Package-manager lifecycle scripts execute during install or build workflows. Inspect this command and its dependencies before proceeding.")
 
     if filename == "setup.py":
-        _finding(findings, seen, "python-install-script", "medium", path,
+        record("python-install-script", "medium",
                  "setup.py is executable Python installation/build logic",
                  "Python packaging may execute setup.py during build or installation. Review it before installing or building the project.")
     elif filename in {"makefile", "dockerfile", "build.rs"}:
-        _finding(findings, seen, "build-execution-surface", "low", path,
+        record("build-execution-surface", "low",
                  f"{filename} can define code executed by a build workflow",
                  "Presence is not evidence of malicious behavior. Review build commands before invoking the tool.")
     elif path.startswith(".github/workflows/") and filename.endswith((".yml", ".yaml")):
-        _finding(findings, seen, "ci-workflow-execution-surface", "low", path,
+        record("ci-workflow-execution-surface", "low",
                  "CI workflow can execute repository-controlled commands",
                  "Review workflow triggers, permissions, and commands before enabling CI for an untrusted repository.")
 
@@ -410,7 +1086,8 @@ def scan_repository_security(
 
     Regular files are considered, including ignored and untracked files,
     except Python bytecode and common cache directories excluded by default.
-    Pass ``include_generated=True`` to include those paths. Oversized,
+    Those policy exclusions do not make coverage incomplete; pass
+    ``include_generated=True`` to include them. Oversized,
     unreadable, linked, changing, or over-limit entries make coverage
     incomplete rather than being treated as safe.
     """
@@ -524,10 +1201,6 @@ def scan_repository_security(
                 if not include_generated and _is_generated_python_cache(relative_path, is_directory=True):
                     result.generated_paths_excluded += 1
                     record_skipped(relative_path, "generated_cache_excluded")
-                    _add_once(
-                        result.limitations,
-                        "Generated Python bytecode/cache paths were excluded from static review; use --include-generated to inspect them.",
-                    )
                     continue
                 directory_count += 1
                 if directory_count > MAX_DIRECTORIES:
@@ -578,10 +1251,6 @@ def scan_repository_security(
             if not include_generated and _is_generated_python_cache(relative_path, is_directory=False):
                 result.generated_paths_excluded += 1
                 record_skipped(relative_path, "generated_bytecode_excluded")
-                _add_once(
-                    result.limitations,
-                    "Generated Python bytecode/cache paths were excluded from static review; use --include-generated to inspect them.",
-                )
                 continue
             if entry_stat.st_size < 0 or entry_stat.st_size > MAX_FILE_BYTES:
                 record_skipped(relative_path, "individual_file_size_limit")
@@ -649,6 +1318,7 @@ def scan_repository_security(
                         findings, seen, "active-git-hook", "medium", relative_path,
                         "Executable file uses a standard Git hook name",
                         "Git may execute this hook during matching Git operations. Review it before using Git with this repository; the scanner did not execute it.",
+                        file_sha256=hashlib.sha256(data).hexdigest(),
                     )
             except OSError as exc:
                 record_skipped(relative_path, "file_read_error")
@@ -790,7 +1460,7 @@ def scan_repository_security(
     result.errors = list(dict.fromkeys(result.errors))
     result.limitations = list(dict.fromkeys(result.limitations))
     result.skipped_entry_details.sort(key=lambda item: (item["path"], item["reason"]))
-    if result.errors or result.limitations or result.generated_paths_excluded:
+    if result.errors or result.limitations:
         result.status = "incomplete"
     elif result.findings:
         result.status = "requires_review"

@@ -10,10 +10,171 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.wrapper.core import CommandWrapper, WrapperDecision, WrapperTier
+from src.wrapper.core import (
+    FRESH_CHECKOUT_ROOT,
+    CommandWrapper,
+    WrapperDecision,
+    WrapperTier,
+    _is_fresh_repository_review,
+    _is_fresh_test_install,
+    _is_fresh_venv_setup,
+    _validated_fresh_venv_python,
+)
 from src.wrapper.commands import CommandClassifier, Tier
 from src.wrapper.detection import RepositoryDetector, RepositoryInfo, RepositoryType, DetectionMethod
 from src.wrapper.cache import ScanCache, CacheKey
+
+
+def test_fresh_venv_setup_route_matches_only_exact_command_and_checkout():
+    assert _is_fresh_venv_setup(
+        "python3", ("python3", "-m", "venv", ".venv"), FRESH_CHECKOUT_ROOT,
+    )
+
+    rejected = (
+        ("python", ("python", "-m", "venv", ".venv"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "venv", "other"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "venv", ".venv", "--clear"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", "x"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "venv", ".venv"), FRESH_CHECKOUT_ROOT.parent),
+    )
+    assert all(not _is_fresh_venv_setup(command, argv, cwd) for command, argv, cwd in rejected)
+
+
+def test_fresh_test_install_route_matches_only_exact_command_and_checkout():
+    assert _is_fresh_test_install(
+        "python3", ("python3", "-m", "pip", "install", ".[test]"),
+        FRESH_CHECKOUT_ROOT,
+    )
+    rejected = (
+        ("python", ("python", "-m", "pip", "install", ".[test]"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", "."), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", "other[test]"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", ".[dev]"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", "--upgrade", ".[test]"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", ".[test]", "--no-deps"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "pip", "install", ".[test]"), FRESH_CHECKOUT_ROOT.parent),
+    )
+    assert all(
+        not _is_fresh_test_install(command, argv, cwd)
+        for command, argv, cwd in rejected
+    )
+
+
+def test_fresh_test_install_selects_python_inside_validated_venv(tmp_path, monkeypatch):
+    import src.wrapper.core as wrapper_core
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    venv = checkout / ".venv"
+    bin_dir = venv / "bin"
+    bin_dir.mkdir(parents=True)
+    # The production validator rejects group/other-writable venv directories.
+    venv.chmod(0o700)
+    bin_dir.chmod(0o700)
+    trusted_python = tmp_path / "python3"
+    trusted_python.write_text("trusted interpreter placeholder")
+    trusted_python.chmod(0o755)
+    config = venv / "pyvenv.cfg"
+    config.write_text(
+        f"home = {tmp_path}\ninclude-system-site-packages = false\nversion = 3.14.0\n"
+    )
+    config.chmod(0o600)
+    (bin_dir / "python").symlink_to(trusted_python)
+    monkeypatch.setattr(wrapper_core, "FRESH_CHECKOUT_ROOT", checkout)
+
+    selected = _validated_fresh_venv_python(checkout, trusted_python)
+
+    assert selected is not None
+    assert selected.is_relative_to((venv / "bin").absolute())
+    assert selected.name == "python"
+
+
+def test_fresh_test_install_blocks_untrusted_venv_configuration(tmp_path, monkeypatch):
+    import src.wrapper.core as wrapper_core
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    venv = checkout / ".venv"
+    bin_dir = venv / "bin"
+    bin_dir.mkdir(parents=True)
+    trusted_python = tmp_path / "python3"
+    trusted_python.write_text("trusted interpreter placeholder")
+    trusted_python.chmod(0o755)
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {tmp_path}\ninclude-system-site-packages = true\n"
+    )
+    (bin_dir / "python").symlink_to(trusted_python)
+    monkeypatch.setattr(wrapper_core, "FRESH_CHECKOUT_ROOT", checkout)
+
+    assert _validated_fresh_venv_python(checkout, trusted_python) is None
+
+
+def test_fresh_repository_review_matches_only_exact_invocation():
+    exact = ("python3", "-m", "src.wrapper.diagnostic_repository_review")
+    assert _is_fresh_repository_review("python3", exact, FRESH_CHECKOUT_ROOT)
+
+    rejected = (
+        ("python", exact, FRESH_CHECKOUT_ROOT),
+        ("python3", (*exact, "/tmp/other"), FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "src.wrapper.diagnostic_repository_review", "--json"),
+         FRESH_CHECKOUT_ROOT),
+        ("python3", ("python3", "-m", "src.wrapper.diagnostic_repository_review",
+                     "/home/kali/LinuxSecMonitor-release"),
+         FRESH_CHECKOUT_ROOT),
+        ("python3", exact, FRESH_CHECKOUT_ROOT.parent),
+    )
+    assert all(
+        not _is_fresh_repository_review(command, argv, cwd)
+        for command, argv, cwd in rejected
+    )
+
+
+def test_fresh_repository_review_delegates_once_without_outer_decision(monkeypatch):
+    wrapper = CommandWrapper(
+        "python3",
+        ("python3", "-m", "src.wrapper.diagnostic_repository_review"),
+        cwd=FRESH_CHECKOUT_ROOT,
+    )
+    delegated = MagicMock(return_value=0)
+    monkeypatch.setattr(wrapper, "_run_fresh_repository_review", delegated)
+    monkeypatch.setattr(
+        wrapper, "_make_decision",
+        lambda: pytest.fail("exact review must not start an outer repository scan"),
+    )
+
+    assert wrapper.execute() == 0
+    delegated.assert_called_once_with()
+
+
+def test_fresh_repository_review_launches_once_with_validated_venv(monkeypatch):
+    import src.wrapper.core as wrapper_core
+
+    trusted_python = Path("/usr/bin/python3.14")
+    venv_python = FRESH_CHECKOUT_ROOT / ".venv" / "bin" / "python"
+    subprocess_run = MagicMock(return_value=SimpleNamespace(returncode=0))
+    path_manager = SimpleNamespace(
+        resolve_trusted_executable=MagicMock(return_value=trusted_python),
+    )
+    wrapper = CommandWrapper(
+        "python3",
+        ("python3", "-m", "src.wrapper.diagnostic_repository_review"),
+        cwd=FRESH_CHECKOUT_ROOT,
+        path_manager=path_manager,
+    )
+    monkeypatch.setattr(
+        wrapper_core, "_validated_fresh_venv_python",
+        lambda root, trusted: venv_python,
+    )
+    monkeypatch.setattr(wrapper_core.subprocess, "run", subprocess_run)
+
+    assert wrapper._run_fresh_repository_review() == 0
+    subprocess_run.assert_called_once_with(
+        [str(venv_python), "-m", "src.wrapper.diagnostic_repository_review"],
+        cwd=FRESH_CHECKOUT_ROOT,
+        check=False,
+        shell=False,
+        env={"PATH": wrapper_core.FRESH_VENV_SETUP_PATH},
+    )
 
 
 class TestCommandIdentification:
@@ -138,6 +299,7 @@ class TestTierSelection:
         assert decision.tier == WrapperTier.TIER_3_PASSTHROUGH
         assert decision.is_passthrough
 
+
     def test_bypass_absolute_path(self):
         """Test bypass for absolute path commands."""
         wrapper = CommandWrapper("/usr/bin/git", ["/usr/bin/git", "checkout", "main"])
@@ -166,6 +328,110 @@ class TestTierSelection:
         decision = wrapper.get_decision()
         assert decision.tier == WrapperTier.BYPASS
         assert decision.bypass_reason == "sudo_environment"
+
+
+def test_incomplete_inspection_reason_uses_only_bounded_stage_codes():
+    report = {
+        "coverage_complete": False,
+        "scanner_status": {
+            "inventory": {"coverage_complete": True},
+            "malware": {"coverage_complete": False, "reason_code": "timeout"},
+            "security": {"coverage_complete": False, "reason_code": "password=hunter2"},
+        },
+        "repository": "/private/repository/path",
+        "scanner_errors": {"malware": ["secret=do-not-print"]},
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "a" * 64,
+    }
+    reason = CommandWrapper._inspection_block_reason(report)
+    assert reason == (
+        "repository inspection is incomplete "
+        "(inventory=complete; malware=timeout; security=incomplete_coverage)"
+    )
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") == reason
+    assert "/private" not in reason
+    assert "hunter2" not in reason
+    assert "do-not-print" not in reason
+
+
+def test_clone_inconsistent_stage_errors_use_fixed_code_only():
+    report = {
+        "coverage_complete": True,
+        "scanner_status": {
+            "inventory": {"coverage_complete": True},
+            "malware": {
+                "coverage_complete": True,
+                "reason_code": "password=secret",
+                "errors": ["private path /hidden/repo"],
+            },
+            "security": {"coverage_complete": True},
+        },
+        "repository_content_hash": "same-hash",
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "a" * 64,
+    }
+
+    reason = CommandWrapper._clone_review_block_reason(report, "same-hash")
+
+    assert reason == "repository inspection is incomplete (malware=scanner_error)"
+    assert "/hidden" not in reason
+    assert "secret" not in reason
+
+
+def test_git_hook_coverage_is_required_for_wrapper_approval():
+    complete_stages = {
+        "inventory": {"coverage_complete": True},
+        "malware": {"coverage_complete": True, "status": "no_detection"},
+        "security": {"coverage_complete": True},
+    }
+    report = {
+        "coverage_complete": True,
+        "scanner_status": complete_stages,
+        "repository_content_hash": "same-hash",
+        "repository_changed_during_scan": False,
+        "malware_findings": [],
+        "git_hook_config_fingerprint": "a" * 64,
+    }
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "Git hook configuration coverage is unresolved "
+        "(git_hooks=git_hook_unresolved)"
+    )
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
+        "Git hook configuration coverage is unresolved "
+        "(git_hooks=git_hook_unresolved)"
+    )
+
+    report["coverage_complete"] = False
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "repository inspection is incomplete "
+        "(inventory=complete; malware=complete; security=complete; "
+        "git_hooks=git_hook_unresolved)"
+    )
+    report["coverage_complete"] = True
+
+    report["git_hook_config_coverage"] = "local_only"
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "Git hook configuration coverage is unresolved "
+        "(git_hooks=git_hook_unresolved)"
+    )
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
+        "Git hook configuration coverage is unresolved "
+        "(git_hooks=git_hook_unresolved)"
+    )
+
+    report["git_hook_config_coverage"] = "complete"
+    assert CommandWrapper._inspection_block_reason(report) is None
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") is None
+
+    report["git_hook_config_coverage"] = "not_applicable"
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "Git hook configuration coverage is unresolved "
+        "(git_hooks=git_hook_unresolved)"
+    )
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
+        "Git hook configuration coverage is unresolved "
+        "(git_hooks=git_hook_unresolved)"
+    )
 
 
 class TestUnknownCommands:
@@ -206,6 +472,15 @@ class TestScannerIntegration:
             "repository_changed_during_scan": False,
             "findings": [],
         }
+        from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
+        hook_status, hook_findings, hook_fingerprint, _, _ = assess_git_hook_config_coverage_with_reason(
+            Path.cwd(), argv=("git", "checkout", "main"),
+        )
+        mock_report.return_value.update({
+            "git_hook_config_coverage": hook_status,
+            "git_hook_findings": hook_findings,
+            "git_hook_config_fingerprint": hook_fingerprint,
+        })
         mock_request.return_value = object()  # non-None approval record
         mock_consume.return_value = True
         mock_run.return_value = 0
@@ -238,6 +513,15 @@ class TestScannerIntegration:
             "findings": [],
             "scanner_errors": {},
         }
+        from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
+        hook_status, hook_findings, hook_fingerprint, _, _ = assess_git_hook_config_coverage_with_reason(
+            Path.cwd(), argv=("git", "status"),
+        )
+        mock_report.return_value.update({
+            "git_hook_config_coverage": hook_status,
+            "git_hook_findings": hook_findings,
+            "git_hook_config_fingerprint": hook_fingerprint,
+        })
         mock_run.return_value = 0
 
         wrapper = CommandWrapper("git", ["git", "status"])
@@ -309,6 +593,31 @@ class TestRunCommandChildEnvironment:
 
         # Parent environment remains unchanged.
         assert dict(os.environ) == environ_before
+
+    def test_vscode_shell_launcher_receives_only_gui_session_additions(
+        self, tmp_path, monkeypatch,
+    ):
+        import src.wrapper.core as wrapper_core
+
+        wrapper = CommandWrapper("sh", ["sh", "/usr/bin/code", "."], cwd=tmp_path)
+        captured = {}
+        monkeypatch.setattr(
+            wrapper_core, "build_gui_session_environment",
+            lambda: {"DISPLAY": ":test", "XDG_RUNTIME_DIR": "/run/user/1000"},
+        )
+        monkeypatch.setattr(
+            wrapper_core.subprocess, "run",
+            lambda argv, **kwargs: captured.update(argv=argv, **kwargs)
+            or SimpleNamespace(returncode=0),
+        )
+
+        assert wrapper._run_command(wrapper.argv) == 0
+        assert captured["env"]["DISPLAY"] == ":test"
+        assert captured["env"]["XDG_RUNTIME_DIR"] == "/run/user/1000"
+        assert wrapper_core._is_vscode_shell_launcher(wrapper.argv)
+        assert not wrapper_core._is_vscode_shell_launcher(
+            ["sh", "/tmp/code", "."],
+        )
 
 
 if __name__ == "__main__":

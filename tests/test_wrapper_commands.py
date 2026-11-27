@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.wrapper.commands import CommandClassifier, Tier
 
 
@@ -155,6 +157,81 @@ class TestTier3Commands:
         assert tier == Tier.TIER_3_PASSTHROUGH
 
 
+class TestInterpreterModuleSubcommands:
+    """Tests for python/python3 module and script subcommand routing.
+
+    Module (-m) and script invocations must remain at TIER_2_WARN so they are
+    guarded by repository review. Only explicit metadata flags (--help,
+    --version, help, version) are passthrough. The inline -c form is an
+    inline-interpreter bypass (executes code directly, not a module).
+    """
+
+    def setup_method(self):
+        self.classifier = CommandClassifier()
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["python", "-m", "pytest"],
+            ["python", "-m", "pytest", "tests/test_wrapper_commands.py"],
+            ["python", "-m", "unittest", "discover"],
+            ["python", "-m", "pip", "list"],
+            ["python3", "-m", "pytest"],
+            ["python3", "-m", "unittest"],
+            ["python3", "-m", "pip", "install", "foo"],
+        ],
+    )
+    def test_module_subcommand_is_guarded_tier2(self, argv):
+        tier, reason = self.classifier.classify("python", argv)
+        assert tier == Tier.TIER_2_WARN
+        assert reason is None
+
+    def test_python_script_is_tier2_warn(self):
+        tier, reason = self.classifier.classify("python", ["python", "script.py"])
+        assert tier == Tier.TIER_2_WARN
+        assert reason is None
+
+    def test_python3_script_is_tier2_warn(self):
+        tier, reason = self.classifier.classify("python3", ["python3", "script.py"])
+        assert tier == Tier.TIER_2_WARN
+        assert reason is None
+
+    def test_python_help_is_passthrough(self):
+        tier, reason = self.classifier.classify("python", ["python", "--help"])
+        assert tier == Tier.TIER_3_PASSTHROUGH
+
+    def test_python_version_is_passthrough(self):
+        tier, reason = self.classifier.classify("python", ["python", "--version"])
+        assert tier == Tier.TIER_3_PASSTHROUGH
+
+    def test_python_c_is_guarded_not_bypass(self):
+        # python -c must remain TIER_2_WARN (guarded), not inline-interpreter bypass.
+        tier, reason = self.classifier.classify("python", ["python", "-c", "print(1)"])
+        assert tier == Tier.TIER_2_WARN
+        assert reason is None
+
+    def test_python3_c_is_guarded_not_bypass(self):
+        tier, reason = self.classifier.classify("python3", ["python3", "-c", "print(1)"])
+        assert tier == Tier.TIER_2_WARN
+        assert reason is None
+
+    def test_bare_python_is_tier2_warn(self):
+        tier, reason = self.classifier.classify("python", ["python"])
+        assert tier == Tier.TIER_2_WARN
+
+    def test_bare_python3_is_tier2_warn(self):
+        tier, reason = self.classifier.classify("python3", ["python3"])
+        assert tier == Tier.TIER_2_WARN
+
+    def test_python_module_subcommand_remains_guarded_not_passthrough(self):
+        # python -m pip install must remain TIER_2_WARN (guarded), not
+        # passthrough; the module is loaded by python and can execute code.
+        tier, reason = self.classifier.classify(
+            "python", ["python", "-m", "pip", "install", "package"],
+        )
+        assert tier == Tier.TIER_2_WARN
+
+
 class TestBypassDetection:
     """Tests for bypass detection."""
 
@@ -183,8 +260,10 @@ class TestBypassDetection:
 
     def test_inline_python_c_bypass(self):
         tier, reason = self.classifier.classify("python", ["python", "-c", "print('hello')"])
-        assert tier == Tier.BYPASS
-        assert reason == "inline_interpreter"
+        # Inline Python must remain reviewed; unlike shell -c, it is not a
+        # wrapper bypass.
+        assert tier == Tier.TIER_2_WARN
+        assert reason is None
 
     def test_inline_node_c_bypass(self):
         tier, reason = self.classifier.classify("node", ["node", "-c", "console.log('hello')"])

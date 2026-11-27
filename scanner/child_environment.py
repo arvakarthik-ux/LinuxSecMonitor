@@ -166,6 +166,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
@@ -499,6 +500,87 @@ def build_child_environment(
             raise RuntimeError(
                 "child environment policy rejected dangerous key"
             )
+    return result
+
+
+def build_gui_session_environment(
+    parent: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return validated desktop-session variables for an explicitly reviewed GUI launch.
+
+    This is deliberately separate from ``build_child_environment`` so ordinary
+    reviewed commands continue to receive no display, XDG runtime, or D-Bus
+    variables. Local X11 values are syntax checked; Wayland and D-Bus sockets
+    must be owned by this user and live below a private XDG runtime directory.
+    """
+    parent_env = _read_only_parent(parent)
+    uid = _effective_uid()
+    if uid is None:
+        return {}
+
+    result: dict[str, str] = {}
+    display = parent_env.get("DISPLAY", "")
+    if isinstance(display, str) and re.fullmatch(
+        r"[A-Za-z0-9_.-]*:[0-9]{1,5}(?:\.[0-9]{1,5})?", display,
+    ):
+        result["DISPLAY"] = display
+
+    authority = parent_env.get("XAUTHORITY", "")
+    if isinstance(authority, str) and authority and os.path.isabs(authority):
+        try:
+            info = os.lstat(authority)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == uid
+                and not info.st_mode & 0o077
+                and os.access(authority, os.R_OK)
+            ):
+                result["XAUTHORITY"] = authority
+        except OSError:
+            pass
+
+    runtime_dir: Path | None = None
+    runtime_value = parent_env.get("XDG_RUNTIME_DIR", "")
+    if isinstance(runtime_value, str) and runtime_value and os.path.isabs(runtime_value):
+        try:
+            info = os.lstat(runtime_value)
+            if (
+                stat.S_ISDIR(info.st_mode)
+                and info.st_uid == uid
+                and not info.st_mode & 0o077
+            ):
+                runtime_dir = Path(runtime_value).resolve(strict=True)
+                result["XDG_RUNTIME_DIR"] = str(runtime_dir)
+        except (OSError, RuntimeError):
+            pass
+
+    wayland_display = parent_env.get("WAYLAND_DISPLAY", "")
+    if runtime_dir is not None and isinstance(wayland_display, str) and re.fullmatch(
+        r"[A-Za-z0-9_.-]{1,128}", wayland_display,
+    ):
+        socket_path = runtime_dir / wayland_display
+        try:
+            info = os.lstat(socket_path)
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                result["WAYLAND_DISPLAY"] = wayland_display
+        except OSError:
+            pass
+
+    bus_address = parent_env.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if runtime_dir is not None and isinstance(bus_address, str):
+        fields = bus_address.split(",")
+        if fields and fields[0].startswith("unix:path=") and all(
+            re.fullmatch(r"guid=[A-Fa-f0-9]+", item) for item in fields[1:]
+        ):
+            bus_path = Path(fields[0][len("unix:path="):])
+            try:
+                bus_path.resolve(strict=False).relative_to(runtime_dir)
+                info = os.lstat(bus_path)
+                if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                    result["DBUS_SESSION_BUS_ADDRESS"] = bus_address
+            except (OSError, RuntimeError, ValueError):
+                pass
+
     return result
 
 
