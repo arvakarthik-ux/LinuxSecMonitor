@@ -81,14 +81,14 @@ rollback() {
         info 'An installation step failed; rolling back changes made by this run.'
         if (( wrapper_attempted == 1 )); then
             if [[ -n "$old_current" && -x "$old_current/venv/bin/python" ]]; then
-                (cd / && env -u PYTHONPATH -u PYTHONHOME "$old_current/venv/bin/python" -m main --wrapper-integration install >/dev/null 2>&1) || true
+                (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$old_current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null 2>&1) || true
             else
-                (cd / && env -u PYTHONPATH -u PYTHONHOME "$release_dir/venv/bin/python" -m main --wrapper-integration uninstall >/dev/null 2>&1) || true
+                (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$release_dir/venv/bin/python" -I -m main --wrapper-integration uninstall >/dev/null 2>&1) || true
             fi
         fi
         if (( activated == 1 )); then
             if (( apt_was_present == 0 )); then
-                sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$release_dir/venv/bin/linuxsecmonitor" --apt-integration uninstall >/dev/null 2>&1 || true
+                (cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/linuxsecmonitor" --apt-integration uninstall >/dev/null 2>&1) || true
             fi
             if (( systemd_was_present == 0 )); then
                 sudo /usr/bin/systemctl disable --now "$TIMER_NAME" >/dev/null 2>&1 || true
@@ -250,8 +250,8 @@ sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "$stage_dir/$TIMER_NAME" | awk '{p
 
 release_dir="$RUNTIME_ROOT/releases/release-$version-$wheel_hash-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 sudo /usr/bin/install -d -o root -g root -m 0755 -- "$release_dir"
-sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$python_path" -I -m venv "$release_dir/venv" || die 'Could not create the protected runtime virtual environment.'
-sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/python" -I -m pip install --no-deps --no-index "$stage_dir/$wheel_file" >/dev/null || die 'Validated wheel installation failed.'
+(cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$python_path" -I -m venv "$release_dir/venv") || die 'Could not create the protected runtime virtual environment.'
+(cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/python" -I -m pip install --no-deps --no-index "$stage_dir/$wheel_file" >/dev/null) || die 'Validated wheel installation failed.'
 sudo /usr/bin/find "$release_dir" -xdev -type f -exec /usr/bin/chmod go-w -- {} +
 sudo /usr/bin/find "$release_dir" -xdev -type d -exec /usr/bin/chmod go-w -- {} +
 sudo /usr/bin/install -o root -g root -m 0600 /dev/null "$release_dir/.linuxsecmonitor-release"
@@ -259,14 +259,14 @@ printf 'format=1\nversion=%s\nwheel_sha256=%s\nrelease=%s\n' "$version" "$wheel_
 sudo /usr/bin/install -o root -g root -m 0600 -- "$build_root/release.receipt" "$release_dir/.linuxsecmonitor-release"
 unsafe=$(sudo /usr/bin/find "$release_dir" -xdev \( -type f -o -type d \) \( ! -uid 0 -o -perm /022 \) -print -quit)
 [[ -z "$unsafe" ]] || die "Protected runtime contains an unsafe owner or mode: $unsafe"
-sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$release_dir/venv/bin/python" -m main --doctor --json >"$build_root/doctor.json" || die 'Installed runtime diagnostics failed.'
+(cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/python" -I -m main --doctor --json) >"$build_root/doctor.json" || die 'Installed runtime diagnostics failed.'
 
 swap="$RUNTIME_ROOT/.current.new.$$"
 sudo /usr/bin/ln -s -- "$release_dir" "$swap"
 sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current"
 activated=1
 
-sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$RUNTIME_ROOT/current/venv/bin/python" -m main --apt-integration install >/dev/null || die 'APT hook installation or effective-order verification failed.'
+(cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --apt-integration install >/dev/null) || die 'APT hook installation or effective-order verification failed.'
 sudo /usr/bin/install -o root -g root -m 0644 -- "$stage_dir/$SERVICE_NAME" "/etc/systemd/system/$SERVICE_NAME"
 sudo /usr/bin/install -o root -g root -m 0644 -- "$stage_dir/$TIMER_NAME" "/etc/systemd/system/$TIMER_NAME"
 sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}')" = "$SERVICE_SHA256" || die 'Installed signature service failed its content check.'
@@ -275,10 +275,10 @@ sudo /usr/bin/systemctl daemon-reload
 sudo /usr/bin/systemctl enable --now "$TIMER_NAME" || die 'Signature update timer could not be enabled.'
 
 wrapper_attempted=1
-(cd / && env -u PYTHONPATH -u PYTHONHOME "$RUNTIME_ROOT/current/venv/bin/python" -m main --wrapper-integration install >/dev/null) || die 'Git wrapper installation failed.'
+(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null) || die 'Git wrapper installation failed.'
 export PATH="$HOME/.local/bin:$PATH"
-(cd / && env -u PYTHONPATH -u PYTHONHOME "$RUNTIME_ROOT/current/venv/bin/python" -m main --apt-integration status) | grep -Eq 'APT integration: enabled' || die 'APT hook status verification failed.'
-(cd / && env -u PYTHONPATH -u PYTHONHOME "$RUNTIME_ROOT/current/venv/bin/python" -m main --wrapper-integration status --json) | grep -Eq '"via_wrapper": true' || die 'Git wrapper PATH verification failed; open a new shell or repair PATH.'
+(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --apt-integration status) | grep -Eq 'APT integration: enabled' || die 'APT hook status verification failed.'
+(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration status --json) | grep -Eq '"via_wrapper": true' || die 'Git wrapper PATH verification failed; open a new shell or repair PATH.'
 
 printf 'format=1\nversion=%s\nwheel_sha256=%s\nrelease=%s\nservice_sha256=%s\ntimer_sha256=%s\n' \
     "$version" "$wheel_hash" "$release_dir" "$SERVICE_SHA256" "$TIMER_SHA256" >"$build_root/deployment.receipt"

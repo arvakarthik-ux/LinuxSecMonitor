@@ -9,6 +9,7 @@ import io
 import os
 import re
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -204,6 +205,84 @@ def test_installer_avoids_system_setuptools_import_and_preserves_protected_insta
     assert 'x["sha256"]' in installer
     assert '"$old_current" "$swap"' in installer
     assert 'rm -rf --one-file-system -- "$release_dir"' in installer
+
+
+def test_installer_runtime_module_commands_use_isolated_python_from_root():
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text(encoding="utf-8")
+    runtime_commands = [line for line in installer.splitlines() if "-m main" in line]
+
+    assert runtime_commands
+    for command in runtime_commands:
+        assert "(cd / &&" in command
+        assert "-I -m main" in command
+        if "sudo " in command:
+            assert "sudo /usr/bin/env -i" in command
+            assert "HOME=/root" in command
+            assert "PYTHONNOUSERSITE=1" in command
+
+    privileged_python_commands = [
+        line for line in installer.splitlines()
+        if "sudo " in line and "python" in line
+    ]
+    assert privileged_python_commands
+    for command in privileged_python_commands:
+        assert "(cd / &&" in command
+        assert "sudo /usr/bin/env -i" in command
+        assert " -I " in command
+
+
+def test_isolated_runtime_import_ignores_untrusted_checkout_cwd_and_pythonpath(tmp_path):
+    untrusted_checkout = tmp_path / "LinuxSecMonitor"
+    untrusted_checkout.mkdir()
+    (untrusted_checkout / "main.py").write_text(
+        "print('UNTRUSTED_CHECKOUT')\n", encoding="utf-8",
+    )
+
+    runtime_venv = tmp_path / "protected-runtime" / "venv"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(runtime_venv)],
+        cwd="/", env={"PATH": os.defpath, "HOME": str(tmp_path)},
+        check=True, capture_output=True, text=True,
+    )
+    runtime_python = runtime_venv / "bin" / "python"
+    purelib = subprocess.run(
+        [str(runtime_python), "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        cwd="/", env={"PATH": os.defpath, "HOME": str(tmp_path)},
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    installed_main = Path(purelib) / "main.py"
+    installed_main.write_text("print(__file__)\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [str(runtime_python), "-I", "-m", "main"],
+        cwd=untrusted_checkout,
+        env={
+            "PATH": os.defpath,
+            "HOME": str(tmp_path),
+            "PYTHONPATH": str(untrusted_checkout),
+            "PYTHONHOME": str(untrusted_checkout),
+        },
+        check=True, capture_output=True, text=True,
+    )
+
+    assert Path(result.stdout.strip()).resolve() == installed_main.resolve()
+
+
+def test_installer_failure_rollback_restores_runtime_and_removes_first_install_hooks():
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text(encoding="utf-8")
+    rollback = installer.split("rollback() {", 1)[1].split("\n}\ntrap rollback EXIT", 1)[0]
+
+    assert "if (( activated == 1 )); then" in rollback
+    assert 'if (( apt_was_present == 0 )); then' in rollback
+    assert "(cd / && sudo /usr/bin/env -i" in rollback
+    assert '"$release_dir/venv/bin/linuxsecmonitor" --apt-integration uninstall' in rollback
+    assert 'sudo /usr/bin/ln -s -- "$old_current" "$swap"' in rollback
+    assert 'sudo /usr/bin/rm -f -- "$RUNTIME_ROOT/current"' in rollback
+    assert 'sudo /usr/bin/rm -rf --one-file-system -- "$release_dir"' in rollback
+    assert 'sudo /usr/bin/rm -rf --one-file-system -- "$stage_dir"' in rollback
+    assert 'if (( wrapper_attempted == 1 )); then' in rollback
 
 
 def test_pinned_pip_runner_uses_a_private_umask_for_wheel_metadata():
