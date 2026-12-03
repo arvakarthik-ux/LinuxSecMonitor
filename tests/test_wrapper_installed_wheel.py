@@ -442,6 +442,40 @@ class TestInstalledWheelImports:
 class TestInstallScopingAndFreshShell:
     """Scenarios b and c: install scoping and fresh-shell resolution."""
 
+    def test_wrapper_install_from_checkout_uses_invoking_users_home(self, venv, tmp_path):
+        home = tmp_path / "invoking-user-home"
+        home.mkdir()
+        bashrc = home / ".bashrc"
+        bashrc.write_text("# invoking user rc\n", encoding="utf-8")
+        checkout = tmp_path / "LinuxSecMonitor"
+        checkout.mkdir()
+        (checkout / "main.py").write_text(
+            "raise RuntimeError('source checkout must not run')\n", encoding="utf-8",
+        )
+
+        result = _run(
+            [venv.cli, "--json", "--wrapper-integration", "install"],
+            env=_env(home, os.pathsep.join([str(venv.bin), "/usr/bin", "/bin"])),
+            cwd=checkout,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["success"] is True
+        wrapper_dir = home / ".local" / "bin"
+        assert wrapper_dir.is_dir()
+        assert (wrapper_dir / "git").is_symlink()
+        assert (wrapper_dir / "lsmonitor-git").is_file()
+        assert MARKER_START in bashrc.read_text(encoding="utf-8")
+        changed_paths = [
+            Path(item)
+            for item in payload["modified_files"] + payload["backed_up_files"]
+        ]
+        assert changed_paths
+        assert all(path == home or home in path.parents for path in changed_paths)
+        for path in wrapper_dir.iterdir():
+            assert path.lstat().st_uid == os.geteuid()
+
     def test_install_touches_only_expected_user_scoped_files(self, installed):
         proc = installed.install
         assert proc.returncode == 0, proc.stdout + proc.stderr

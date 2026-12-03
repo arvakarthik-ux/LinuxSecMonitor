@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import re
+import stat
 import subprocess
 import sys
 import zipfile
@@ -193,7 +194,7 @@ def test_installer_avoids_system_setuptools_import_and_preserves_protected_insta
     assert 'python_path=$(/usr/bin/readlink -f -- "$python")' in installer
     assert "build-wheel" in installer
     assert "-u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV" in installer
-    assert "trap rollback EXIT" in installer
+    assert "trap on_exit EXIT" in installer
     assert '"$stage_dir/$wheel_file"' in installer
     assert '"$wheel_hash" || die \'Staged wheel hash does not match the validated wheel.\'' in installer
     assert "setuptools==80.9.0" in requirements
@@ -202,9 +203,27 @@ def test_installer_avoids_system_setuptools_import_and_preserves_protected_insta
     assert "sys.version_info < (3, 11)" in installer
     assert installer.index("build-wheel") < installer.index("sudo -v")
     assert '"$release_dir/venv/bin/python" -I -m pip install --no-deps --no-index' in installer
+    assert 'find "$release_dir" -xdev -type d -exec /usr/bin/chmod 0755' in installer
+    assert 'find "$release_dir" -xdev -type f -perm /111 -exec /usr/bin/chmod 0755' in installer
+    assert 'find "$release_dir" -xdev -type f ! -perm /111 -exec /usr/bin/chmod 0644' in installer
+    assert 'sudo /usr/bin/find "$release_dir" -xdev \\( -type f -o -type d \\) \\( ! -uid 0 -o -perm /022 \\)' in installer
+    assert 'runtime_cli_mode" == 755' in installer
     assert 'x["sha256"]' in installer
     assert '"$old_current" "$swap"' in installer
     assert 'rm -rf --one-file-system -- "$release_dir"' in installer
+    wrapper_install = next(
+        line for line in installer.splitlines()
+        if "--wrapper-integration install" in line and "RUNTIME_ROOT/current" in line
+    )
+    assert wrapper_install.startswith("(cd / && env ")
+    assert "sudo " not in wrapper_install
+    assert "HOME=" not in wrapper_install
+    apt_install = next(
+        line for line in installer.splitlines()
+        if "--apt-integration install" in line and "RUNTIME_ROOT/current" in line
+    )
+    timer_enable = next(line for line in installer.splitlines() if "systemctl enable --now" in line)
+    assert installer.index(wrapper_install) < installer.index(apt_install) < installer.index(timer_enable)
 
 
 def test_installer_runtime_module_commands_use_isolated_python_from_root():
@@ -272,8 +291,14 @@ def test_isolated_runtime_import_ignores_untrusted_checkout_cwd_and_pythonpath(t
 def test_installer_failure_rollback_restores_runtime_and_removes_first_install_hooks():
     root = Path(__file__).resolve().parents[1]
     installer = (root / "install.sh").read_text(encoding="utf-8")
-    rollback = installer.split("rollback() {", 1)[1].split("\n}\ntrap rollback EXIT", 1)[0]
+    rollback = installer.split("rollback() {", 1)[1].split("\non_exit() {", 1)[0]
 
+    assert "local result=$1" in rollback
+    assert "set +e" in rollback
+    assert 'local result=$?' in installer.split("on_exit() {", 1)[1].split("\n}\ntrap on_exit EXIT", 1)[0]
+    assert 'rollback "$result"' in installer
+    assert "trap on_exit EXIT" in installer
+    assert "trap 'if [[ ${lock_owned:-0} == 1 ]]" not in installer
     assert "if (( activated == 1 )); then" in rollback
     assert 'if (( apt_was_present == 0 )); then' in rollback
     assert "(cd / && sudo /usr/bin/env -i" in rollback
@@ -283,6 +308,125 @@ def test_installer_failure_rollback_restores_runtime_and_removes_first_install_h
     assert 'sudo /usr/bin/rm -rf --one-file-system -- "$release_dir"' in rollback
     assert 'sudo /usr/bin/rm -rf --one-file-system -- "$stage_dir"' in rollback
     assert 'if (( wrapper_attempted == 1 )); then' in rollback
+
+
+def test_installer_exit_handler_preserves_failure_status_for_rollback():
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text(encoding="utf-8")
+    handler = installer.split("on_exit() {", 1)[1].split("\n}\ntrap on_exit EXIT", 1)[0]
+    shell = f'''set -Eeuo pipefail
+rollback() {{
+    local status=$1
+    printf 'ROLLBACK_STATUS=%s\\n' "$status"
+    exit "$status"
+}}
+on_exit() {{{handler}
+}}
+trap on_exit EXIT
+exit 37
+'''
+
+    result = subprocess.run(
+        ["/usr/bin/bash", "-c", shell],
+        check=False, capture_output=True, text=True,
+    )
+
+    assert result.returncode == 37
+    assert "ROLLBACK_STATUS=37" in result.stdout
+
+
+def test_protected_runtime_modes_allow_execution_and_deny_untrusted_writes(tmp_path):
+    runtime = tmp_path / "release"
+    runtime_venv = runtime / "venv"
+    runtime_bin = runtime_venv / "bin"
+    source_checkout = tmp_path / "LinuxSecMonitor"
+    marker = runtime / ".linuxsecmonitor-release"
+
+    previous_umask = os.umask(0o077)
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(runtime_venv)],
+            cwd="/", env={"PATH": os.defpath, "HOME": str(tmp_path)},
+            check=True, capture_output=True, text=True,
+        )
+        source_checkout.mkdir()
+        runtime_python = runtime_bin / "python"
+        purelib = subprocess.run(
+            [str(runtime_python), "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+            cwd="/", env={"PATH": os.defpath, "HOME": str(tmp_path)},
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        site_packages = Path(purelib)
+        installed_main = site_packages / "main.py"
+        installed_main.write_text("def main(): print(__file__)\n", encoding="utf-8")
+        cli = runtime_bin / "linuxsecmonitor"
+        cli.write_text(
+            f"#!{runtime_python}\nfrom main import main\nmain()\n",
+            encoding="utf-8",
+        )
+        cli.chmod(0o700)
+        (source_checkout / "main.py").write_text(
+            "raise RuntimeError('untrusted checkout was imported')\n", encoding="utf-8",
+        )
+    finally:
+        os.umask(previous_umask)
+
+    policy = (
+        ["/usr/bin/find", str(runtime), "-xdev", "-type", "d", "-exec", "/usr/bin/chmod", "0755", "--", "{}", "+"],
+        ["/usr/bin/find", str(runtime), "-xdev", "-type", "f", "-perm", "/111", "-exec", "/usr/bin/chmod", "0755", "--", "{}", "+"],
+        ["/usr/bin/find", str(runtime), "-xdev", "-type", "f", "!", "-perm", "/111", "-exec", "/usr/bin/chmod", "0644", "--", "{}", "+"],
+    )
+    for command in policy:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+    marker.write_text("release receipt\n", encoding="utf-8")
+    marker.chmod(0o600)
+
+    directories = [runtime, runtime / "venv", runtime_bin, runtime / "venv" / "lib", site_packages]
+    for directory in directories:
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o755
+        assert stat.S_IMODE(directory.stat().st_mode) & 0o022 == 0
+    assert stat.S_IMODE(cli.stat().st_mode) == 0o755
+    assert stat.S_IMODE(installed_main.stat().st_mode) == 0o644
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    for path in runtime.rglob("*"):
+        if path.is_dir():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o755
+        elif not path.is_symlink() and path != marker:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            assert mode in {0o644, 0o755}
+            assert mode & 0o022 == 0
+
+    result = subprocess.run(
+        [str(cli)], cwd=source_checkout,
+        env={"PATH": os.defpath, "HOME": str(tmp_path)},
+        check=True, capture_output=True, text=True,
+    )
+    assert Path(result.stdout.strip()).resolve() == installed_main.resolve()
+
+    # Model a non-owner's effective permission bits: root-owned 0755/0644 paths
+    # are seen as r-x/r-x and r--/r-- by ordinary users. Remove owner writes as
+    # well here so the test process can prove the filesystem denies mutation.
+    try:
+        for directory in directories:
+            directory.chmod(0o555)
+        cli.chmod(0o555)
+        installed_main.chmod(0o444)
+        if os.geteuid() != 0:
+            with pytest.raises(PermissionError):
+                installed_main.write_text("modified\n", encoding="utf-8")
+            with pytest.raises(PermissionError):
+                (site_packages / "untrusted.py").write_text("x\n", encoding="utf-8")
+        result = subprocess.run(
+            [str(cli)], cwd=source_checkout,
+            env={"PATH": os.defpath, "HOME": str(tmp_path)},
+            check=True, capture_output=True, text=True,
+        )
+        assert Path(result.stdout.strip()).resolve() == installed_main.resolve()
+    finally:
+        for directory in directories:
+            directory.chmod(0o755)
+        cli.chmod(0o755)
+        installed_main.chmod(0o644)
 
 
 def test_pinned_pip_runner_uses_a_private_umask_for_wheel_metadata():

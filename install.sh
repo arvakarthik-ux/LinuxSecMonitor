@@ -73,10 +73,12 @@ systemd_was_present=0
 wrapper_attempted=0
 activated=0
 finished=0
+lock_owned=0
 created_dirs=()
 
 rollback() {
-    local result=$?
+    local result=$1
+    set +e
     if (( result != 0 && finished == 0 )); then
         info 'An installation step failed; rolling back changes made by this run.'
         if (( wrapper_attempted == 1 )); then
@@ -126,10 +128,19 @@ rollback() {
             sudo /usr/bin/rmdir -- "${created_dirs[index]}" 2>/dev/null || true
         done
     fi
+    if (( lock_owned == 1 )); then
+        sudo /usr/bin/rmdir -- "$STATE_DIR/.install.lock" 2>/dev/null || true
+        lock_owned=0
+    fi
     rm -rf -- "$build_root"
     exit "$result"
 }
-trap rollback EXIT
+on_exit() {
+    local result=$?
+    trap - EXIT
+    rollback "$result"
+}
+trap on_exit EXIT
 
 wheel_info=$(env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV \
     "$python_path" -m scanner.deployment build-wheel \
@@ -230,7 +241,6 @@ if sudo /usr/bin/test -e "/etc/systemd/system/$TIMER_NAME" && (( systemd_was_pre
 
 sudo /usr/bin/mkdir -- "$STATE_DIR/.install.lock" 2>/dev/null || die 'Another installer is active or a stale install lock needs administrator review.'
 lock_owned=1
-trap 'if [[ ${lock_owned:-0} == 1 ]]; then sudo /usr/bin/rmdir -- "$STATE_DIR/.install.lock" 2>/dev/null || true; fi; rollback' EXIT
 backup_dir="$STATE_DIR/.rollback.$$"
 sudo /usr/bin/install -d -o root -g root -m 0700 -- "$backup_dir"
 if (( apt_was_present == 1 )); then
@@ -252,19 +262,31 @@ release_dir="$RUNTIME_ROOT/releases/release-$version-$wheel_hash-$(date -u +%Y%m
 sudo /usr/bin/install -d -o root -g root -m 0755 -- "$release_dir"
 (cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$python_path" -I -m venv "$release_dir/venv") || die 'Could not create the protected runtime virtual environment.'
 (cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/python" -I -m pip install --no-deps --no-index "$stage_dir/$wheel_file" >/dev/null) || die 'Validated wheel installation failed.'
-sudo /usr/bin/find "$release_dir" -xdev -type f -exec /usr/bin/chmod go-w -- {} +
-sudo /usr/bin/find "$release_dir" -xdev -type d -exec /usr/bin/chmod go-w -- {} +
+sudo /usr/bin/find "$release_dir" -xdev -type d -exec /usr/bin/chmod 0755 -- {} +
+sudo /usr/bin/find "$release_dir" -xdev -type f -perm /111 -exec /usr/bin/chmod 0755 -- {} +
+sudo /usr/bin/find "$release_dir" -xdev -type f ! -perm /111 -exec /usr/bin/chmod 0644 -- {} +
 sudo /usr/bin/install -o root -g root -m 0600 /dev/null "$release_dir/.linuxsecmonitor-release"
 printf 'format=1\nversion=%s\nwheel_sha256=%s\nrelease=%s\n' "$version" "$wheel_hash" "$release_dir" >"$build_root/release.receipt"
 sudo /usr/bin/install -o root -g root -m 0600 -- "$build_root/release.receipt" "$release_dir/.linuxsecmonitor-release"
 unsafe=$(sudo /usr/bin/find "$release_dir" -xdev \( -type f -o -type d \) \( ! -uid 0 -o -perm /022 \) -print -quit)
 [[ -z "$unsafe" ]] || die "Protected runtime contains an unsafe owner or mode: $unsafe"
+unsafe_directory=$(sudo /usr/bin/find "$release_dir" -xdev -type d ! -perm -0555 -print -quit)
+[[ -z "$unsafe_directory" ]] || die "Protected runtime contains a directory unavailable for user traversal: $unsafe_directory"
+unsafe_file=$(sudo /usr/bin/find "$release_dir" -xdev -type f ! -name .linuxsecmonitor-release ! -perm -0444 -print -quit)
+[[ -z "$unsafe_file" ]] || die "Protected runtime contains a file unavailable for user reading: $unsafe_file"
+runtime_cli_mode=$(sudo /usr/bin/stat -c '%a' "$release_dir/venv/bin/linuxsecmonitor") || die 'Protected LinuxSecMonitor CLI is missing.'
+[[ "$runtime_cli_mode" == 755 ]] || die "Protected LinuxSecMonitor CLI has unexpected permissions: $runtime_cli_mode"
 (cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/python" -I -m main --doctor --json) >"$build_root/doctor.json" || die 'Installed runtime diagnostics failed.'
 
 swap="$RUNTIME_ROOT/.current.new.$$"
 sudo /usr/bin/ln -s -- "$release_dir" "$swap"
 sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current"
 activated=1
+
+wrapper_attempted=1
+(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null) || die 'Git wrapper installation failed.'
+export PATH="$HOME/.local/bin:$PATH"
+(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration status --json) | grep -Eq '"via_wrapper": true' || die 'Git wrapper PATH verification failed; open a new shell or repair PATH.'
 
 (cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --apt-integration install >/dev/null) || die 'APT hook installation or effective-order verification failed.'
 sudo /usr/bin/install -o root -g root -m 0644 -- "$stage_dir/$SERVICE_NAME" "/etc/systemd/system/$SERVICE_NAME"
@@ -273,12 +295,7 @@ sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME
 sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$TIMER_NAME" | awk '{print $1}')" = "$TIMER_SHA256" || die 'Installed signature timer failed its content check.'
 sudo /usr/bin/systemctl daemon-reload
 sudo /usr/bin/systemctl enable --now "$TIMER_NAME" || die 'Signature update timer could not be enabled.'
-
-wrapper_attempted=1
-(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null) || die 'Git wrapper installation failed.'
-export PATH="$HOME/.local/bin:$PATH"
 (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --apt-integration status) | grep -Eq 'APT integration: enabled' || die 'APT hook status verification failed.'
-(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration status --json) | grep -Eq '"via_wrapper": true' || die 'Git wrapper PATH verification failed; open a new shell or repair PATH.'
 
 printf 'format=1\nversion=%s\nwheel_sha256=%s\nrelease=%s\nservice_sha256=%s\ntimer_sha256=%s\n' \
     "$version" "$wheel_hash" "$release_dir" "$SERVICE_SHA256" "$TIMER_SHA256" >"$build_root/deployment.receipt"
