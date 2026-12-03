@@ -112,6 +112,28 @@ def test_non_tty_fails_closed():
     assert result.reason == "interactive terminal unavailable"
 
 
+def test_terminal_eof_fails_closed():
+    master, slave = pty.openpty()
+    terminal = os.fdopen(slave, "r+b", buffering=0)
+
+    def disconnect():
+        time.sleep(0.05)
+        os.close(master)
+
+    worker = threading.Thread(target=disconnect)
+    worker.start()
+    try:
+        result = interactive_review(
+            operation="APT install", target="demo", report="complete scan",
+            continue_enabled=True, terminal=terminal, timeout=1,
+        )
+        assert result.action == "blocked"
+        assert result.reason == "timeout, EOF, interrupt, or terminal disconnect"
+    finally:
+        worker.join(1)
+        terminal.close()
+
+
 def test_stop_delete_requires_confirmation():
     deleted = []
     result, _, _ = _run_with_keys((b"\r", b"NO\n"), delete=lambda: deleted.append(True) or True)

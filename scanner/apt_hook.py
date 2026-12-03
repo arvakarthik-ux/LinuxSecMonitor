@@ -1100,11 +1100,9 @@ def run_apt_preinstall_hook(
         or result.get("coverage_complete") is not True
         for _, result, unchanged in results
     ):
-        _show_blocked_menu(
-            terminal, report=_render_transaction_review(results),
-            reason="one or more package scans are incomplete or failed",
-            results=results,
-        )
+        delete_commands = _render_delete_commands(results)
+        if delete_commands:
+            print(delete_commands, file=output_stream)
         print(
             "APT transaction blocked: at least one archive had incomplete coverage, "
             "an error, or an unavailable scanner.",

@@ -9,6 +9,8 @@ readonly RUNTIME_ROOT=/opt/linuxsecmonitor
 readonly STATE_DIR=/var/lib/linuxsecmonitor
 readonly APT_CONF_DIR=/etc/apt/apt.conf.d
 readonly RECEIPT="$STATE_DIR/deployment.receipt"
+readonly APT_HOOK="$APT_CONF_DIR/00linuxsecmonitor"
+readonly APT_STATE="$STATE_DIR/apt-integration.json"
 readonly SERVICE_NAME=linuxsecmonitor-signatures.service
 readonly TIMER_NAME=linuxsecmonitor-signatures.timer
 readonly SERVICE_SHA256=40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f
@@ -47,7 +49,7 @@ if sys.version_info < (3, 11):
     raise SystemExit("Python 3.11 or newer is required")
 PY
 "$python_path" -m venv --help >/dev/null 2>&1 || die 'Python venv support is required.'
-for tool in git /usr/bin/apt-get /usr/bin/dpkg-deb /usr/bin/clamscan /usr/bin/freshclam /usr/bin/systemctl /usr/bin/install /usr/bin/find /usr/bin/stat /usr/bin/sha256sum; do
+for tool in git /usr/bin/apt-get /usr/bin/dpkg-deb /usr/bin/clamscan /usr/bin/freshclam /usr/bin/systemctl /usr/bin/install /usr/bin/find /usr/bin/stat /usr/bin/sha256sum /usr/bin/base64 /usr/bin/cmp; do
     if [[ "$tool" == git ]]; then command -v git >/dev/null || die 'Git is required.'
     else [[ -x "$tool" ]] || die "Required tool is missing: $tool"
     fi
@@ -66,15 +68,90 @@ stage_dir=
 release_dir=
 old_current=
 backup_dir=
+adopt_tmp=
 receipt_write_started=0
+adoption_receipt_written=0
 backup_prepared=0
 apt_was_present=0
 systemd_was_present=0
+deployment_adoption=0
+timer_state_captured=0
+timer_was_enabled=0
+timer_was_active=0
 wrapper_attempted=0
 activated=0
+activation_swap_created=0
 finished=0
 lock_owned=0
 created_dirs=()
+wrapper_snapshot="$build_root/wrapper-state"
+wrapper_snapshot_ready=0
+
+restore_wrapper_snapshot() {
+    (( wrapper_snapshot_ready == 1 )) || return 0
+    WRAPPER_SNAPSHOT="$wrapper_snapshot" "$python_path" -I -c '
+import json,os,shutil,stat
+root=os.environ["WRAPPER_SNAPSHOT"]
+manifest=json.load(open(os.path.join(root,"manifest.json"),encoding="utf-8"))
+for item in reversed(manifest):
+ p=item["path"]
+ try: info=os.lstat(p)
+ except FileNotFoundError: info=None
+ if info is not None:
+  if stat.S_ISDIR(info.st_mode):
+   if p!=item.get("wrapper_dir"): raise RuntimeError("unexpected directory at wrapper rollback path: "+p)
+   if not item["exists"]: os.rmdir(p)
+  else: os.unlink(p)
+ if not item["exists"]: continue
+ if item["kind"]=="directory":
+  os.makedirs(p,exist_ok=True); os.chmod(p,item["mode"]); continue
+ os.makedirs(os.path.dirname(p),exist_ok=True)
+ if item["kind"]=="symlink": os.symlink(item["target"],p)
+ elif item["kind"]=="file":
+  shutil.copy2(os.path.join(root,item["backup"]),p); os.chmod(p,item["mode"])
+ elif item["kind"]!="directory": raise RuntimeError("invalid wrapper snapshot kind")
+' || info 'Could not fully restore the invoking user wrapper snapshot; inspect the reported paths.'
+}
+
+snapshot_wrapper_state() {
+    local status_json=$1
+    mkdir -m 0700 -- "$wrapper_snapshot"
+    WRAPPER_STATUS="$status_json" WRAPPER_SNAPSHOT="$wrapper_snapshot" "$python_path" -I -c '
+import json,os,shutil,stat
+status=json.loads(os.environ["WRAPPER_STATUS"]); root=os.environ["WRAPPER_SNAPSHOT"]
+paths=[]; wrapper_dir=status.get("wrapper_dir")
+if not isinstance(wrapper_dir,str) or not os.path.isabs(wrapper_dir): raise SystemExit("wrapper status has no absolute wrapper directory")
+paths.append((wrapper_dir,"directory"))
+for entry in status.get("wrappers",[]):
+ for key in ("shim_path","path_link"):
+  p=entry.get(key)
+  if not isinstance(p,str) or not os.path.isabs(p): raise SystemExit("wrapper status contains an invalid path")
+  paths.append((p,"entry"))
+rc=status.get("rc_file")
+if rc is not None:
+ if not isinstance(rc,str) or not os.path.isabs(rc): raise SystemExit("wrapper status contains an invalid shell rc path")
+ paths.extend(((rc,"entry"),(rc+os.path.splitext(rc)[1]+".linuxsecmonitor.bak","entry")))
+manifest=[]; seen=set(); index=0
+for p,role in paths:
+ if p in seen: continue
+ seen.add(p)
+ try: st=os.lstat(p)
+ except FileNotFoundError:
+  manifest.append({"path":p,"exists":False,"kind":"directory" if role=="directory" else "missing","wrapper_dir":wrapper_dir if role=="directory" else None}); continue
+ if st.st_uid!=os.geteuid(): raise SystemExit("refusing to snapshot a wrapper path not owned by the invoking user: "+p)
+ if stat.S_ISDIR(st.st_mode) and role=="directory":
+  manifest.append({"path":p,"exists":True,"kind":"directory","wrapper_dir":wrapper_dir,"mode":stat.S_IMODE(st.st_mode)}); continue
+ if stat.S_ISLNK(st.st_mode): item={"path":p,"exists":True,"kind":"symlink","target":os.readlink(p)}
+ elif stat.S_ISREG(st.st_mode):
+  name="entry-%d"%index; index+=1; shutil.copy2(p,os.path.join(root,name)); os.chmod(os.path.join(root,name),0o600)
+  item={"path":p,"exists":True,"kind":"file","backup":name,"mode":stat.S_IMODE(st.st_mode)}
+ else: raise SystemExit("refusing to snapshot a non-regular wrapper path: "+p)
+ manifest.append(item)
+with open(os.path.join(root,"manifest.json"),"w",encoding="utf-8") as f: json.dump(manifest,f)
+' || { /usr/bin/rmdir -- "$wrapper_snapshot" 2>/dev/null || true; return 1; }
+    chmod 0600 "$wrapper_snapshot/manifest.json"
+    wrapper_snapshot_ready=1
+}
 
 rollback() {
     local result=$1
@@ -82,11 +159,7 @@ rollback() {
     if (( result != 0 && finished == 0 )); then
         info 'An installation step failed; rolling back changes made by this run.'
         if (( wrapper_attempted == 1 )); then
-            if [[ -n "$old_current" && -x "$old_current/venv/bin/python" ]]; then
-                (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$old_current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null 2>&1) || true
-            else
-                (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$release_dir/venv/bin/python" -I -m main --wrapper-integration uninstall >/dev/null 2>&1) || true
-            fi
+            restore_wrapper_snapshot
         fi
         if (( activated == 1 )); then
             if (( apt_was_present == 0 )); then
@@ -100,13 +173,29 @@ rollback() {
                 sudo /usr/bin/install -o root -g root -m 0644 -- "$backup_dir/$SERVICE_NAME" "/etc/systemd/system/$SERVICE_NAME" || true
                 sudo /usr/bin/install -o root -g root -m 0644 -- "$backup_dir/$TIMER_NAME" "/etc/systemd/system/$TIMER_NAME" || true
                 sudo /usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true
+                if (( timer_state_captured == 1 )); then
+                    if (( timer_was_enabled == 1 )); then sudo /usr/bin/systemctl enable "$TIMER_NAME" >/dev/null 2>&1 || true
+                    else sudo /usr/bin/systemctl disable "$TIMER_NAME" >/dev/null 2>&1 || true; fi
+                    if (( timer_was_active == 1 )); then sudo /usr/bin/systemctl start "$TIMER_NAME" >/dev/null 2>&1 || true
+                    else sudo /usr/bin/systemctl stop "$TIMER_NAME" >/dev/null 2>&1 || true; fi
+                fi
             fi
             if [[ -n "$old_current" ]]; then
                 local swap="$RUNTIME_ROOT/.current.rollback.$$"
-                sudo /usr/bin/ln -s -- "$old_current" "$swap" && sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current" || true
+                if sudo /usr/bin/ln -s -- "$old_current" "$swap"; then
+                    sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current" || sudo /usr/bin/rm -f -- "$swap"
+                fi
             else
                 sudo /usr/bin/rm -f -- "$RUNTIME_ROOT/current"
             fi
+        fi
+        if (( activation_swap_created == 1 )); then
+            sudo /usr/bin/rm -f -- "$RUNTIME_ROOT/.current.new.$$" 2>/dev/null || true
+            activation_swap_created=0
+        fi
+        if (( activated == 1 && apt_was_present == 1 && backup_prepared == 1 )); then
+            sudo /usr/bin/install -o root -g root -m 0644 -- "$backup_dir/apt-hook" "$APT_HOOK" 2>/dev/null || true
+            sudo /usr/bin/install -o root -g root -m 0644 -- "$backup_dir/apt-state" "$APT_STATE" 2>/dev/null || true
         fi
         if [[ -n "$release_dir" && "$release_dir" == "$RUNTIME_ROOT/releases/release-"* ]]; then
             sudo /usr/bin/rm -rf --one-file-system -- "$release_dir" 2>/dev/null || true
@@ -114,7 +203,7 @@ rollback() {
         if [[ -n "$stage_dir" && "$stage_dir" == "$STATE_DIR/.staging."* ]]; then
             sudo /usr/bin/rm -rf --one-file-system -- "$stage_dir" 2>/dev/null || true
         fi
-        if (( receipt_write_started == 1 )); then
+        if (( receipt_write_started == 1 || adoption_receipt_written == 1 )); then
             if (( apt_was_present == 1 )) && [[ -n "$backup_dir" && -f "$backup_dir/deployment.receipt" ]]; then
                 sudo /usr/bin/install -o root -g root -m 0600 -- "$backup_dir/deployment.receipt" "$RECEIPT" 2>/dev/null || true
             else
@@ -131,6 +220,9 @@ rollback() {
     if (( lock_owned == 1 )); then
         sudo /usr/bin/rmdir -- "$STATE_DIR/.install.lock" 2>/dev/null || true
         lock_owned=0
+    fi
+    if [[ -n "$adopt_tmp" && "$adopt_tmp" == "$STATE_DIR/.deployment.receipt.adopt."* ]]; then
+        sudo /usr/bin/rm -f -- "$adopt_tmp" 2>/dev/null || true
     fi
     rm -rf -- "$build_root"
     exit "$result"
@@ -177,7 +269,7 @@ for system_directory in / /opt /var /var/lib /var/cache /var/log /etc /etc/apt /
     validate_root_directory "$system_directory"
 done
 
-if sudo /usr/bin/test -e "$RECEIPT"; then
+if sudo /usr/bin/test -e "$RECEIPT" || sudo /usr/bin/test -L "$RECEIPT"; then
     sudo /usr/bin/test -f "$RECEIPT" && sudo /usr/bin/test ! -L "$RECEIPT" || die 'Existing deployment receipt is not a regular file.'
     sudo /usr/bin/test "$(sudo /usr/bin/stat -c %u:%a "$RECEIPT")" = '0:600' || die 'Existing deployment receipt is not root-owned mode 600.'
     grep -Fxq 'format=1' < <(sudo /usr/bin/cat -- "$RECEIPT") || die 'Existing deployment receipt format is unsupported.'
@@ -214,6 +306,7 @@ for path in /opt/linuxsecmonitor /opt/linuxsecmonitor/releases "$STATE_DIR" /var
 done
 if sudo /usr/bin/test -e "$RUNTIME_ROOT/current"; then
     sudo /usr/bin/test -L "$RUNTIME_ROOT/current" || die 'Protected runtime current path is not a symlink.'
+    [[ -z $(sudo /usr/bin/find "$RUNTIME_ROOT" -maxdepth 1 -type l -name current ! -uid 0 -print -quit) ]] || die 'Protected runtime current symlink is not root-owned.'
     old_current=$(sudo /usr/bin/readlink -f -- "$RUNTIME_ROOT/current")
     [[ "$old_current" == "$RUNTIME_ROOT/releases/release-"* ]] || die 'Current runtime target is outside the owned releases directory.'
     if (( apt_was_present == 1 )); then [[ "$old_current" == "$existing_release" ]] || die 'Current runtime does not match the deployment receipt.'; fi
@@ -226,27 +319,118 @@ if sudo /usr/bin/test -e "$RUNTIME_ROOT/current"; then
     grep -Fxq 'format=1' <<<"$old_record" && grep -Fxq "release=$old_current" <<<"$old_record" || die 'Active runtime ownership receipt does not match its path.'
     old_runtime_unsafe=$(sudo /usr/bin/find "$old_current" -xdev \( -type f -o -type d \) \( ! -uid 0 -o -perm /022 \) -print -quit)
     [[ -z "$old_runtime_unsafe" ]] || die "Active runtime contains a writable or non-root-owned path: $old_runtime_unsafe"
+    old_runtime_unsafe_link=$(sudo /usr/bin/find "$old_current" -xdev -type l ! -uid 0 -print -quit)
+    [[ -z "$old_runtime_unsafe_link" ]] || die "Active runtime contains a non-root-owned symlink: $old_runtime_unsafe_link"
     while IFS= read -r -d '' old_link; do
         old_link_target=$(sudo /usr/bin/readlink -f -- "$old_link") || die "Active runtime contains a dangling symlink: $old_link"
         old_target_info=$(sudo /usr/bin/stat -c '%u:%a' "$old_link_target") || die "Could not validate active runtime symlink: $old_link"
         [[ "$old_target_info" == 0:* ]] || die "Active runtime symlink targets a non-root-owned path: $old_link"
         old_target_mode=${old_target_info#*:}
         (( (8#$old_target_mode & 022) == 0 )) || die "Active runtime symlink targets a writable path: $old_link"
+        old_target_component=${old_link_target%/*}
+        [[ -n "$old_target_component" ]] || old_target_component=/
+        while [[ -n "$old_target_component" ]]; do
+            old_component_info=$(sudo /usr/bin/stat -c '%u:%a' "$old_target_component") || die "Could not validate active runtime symlink target parent: $old_link"
+            [[ "${old_component_info%%:*}" == 0 ]] || die "Active runtime symlink target parent is not root-owned: $old_link"
+            old_component_mode=${old_component_info#*:}
+            (( (8#$old_component_mode & 022) == 0 )) || die "Active runtime symlink target parent is writable: $old_link"
+            [[ "$old_target_component" == / ]] && break
+            old_target_component=${old_target_component%/*}
+            [[ -n "$old_target_component" ]] || old_target_component=/
+        done
     done < <(sudo /usr/bin/find "$old_current" -xdev -type l -print0)
 elif (( apt_was_present == 1 )); then
     die 'Deployment receipt exists but the active runtime symlink is missing.'
 fi
-if sudo /usr/bin/test -e "/etc/systemd/system/$SERVICE_NAME" && (( systemd_was_present == 0 )); then die 'An unrelated signature service already occupies the LinuxSecMonitor unit path.'; fi
-if sudo /usr/bin/test -e "/etc/systemd/system/$TIMER_NAME" && (( systemd_was_present == 0 )); then die 'An unrelated signature timer already occupies the LinuxSecMonitor unit path.'; fi
+
+receipt_present=0
+if sudo /usr/bin/test -e "$RECEIPT" || sudo /usr/bin/test -L "$RECEIPT"; then receipt_present=1; fi
+if (( receipt_present == 0 )); then
+    deployment_artifacts=0
+    for artifact in "$RUNTIME_ROOT/current" "$APT_HOOK" "$APT_STATE" "/etc/systemd/system/$SERVICE_NAME" "/etc/systemd/system/$TIMER_NAME"; do
+        if sudo /usr/bin/test -e "$artifact" || sudo /usr/bin/test -L "$artifact"; then deployment_artifacts=1; fi
+    done
+    if (( deployment_artifacts == 1 )); then
+        (( apt_was_present == 0 )) || die 'Cannot adopt a partial deployment when an APT state record already exists.'
+        sudo /usr/bin/test -L "$RUNTIME_ROOT/current" || die 'Adoption refused: active release symlink is missing or not a symlink.'
+        [[ "$old_current" == "$RUNTIME_ROOT/releases/"* ]] || die 'Adoption refused: active release resolves outside the releases directory.'
+        marker_info=$(sudo /usr/bin/stat -c '%F:%u:%a' "$old_marker") || die 'Adoption refused: cannot inspect release marker.'
+        [[ "$marker_info" == 'regular file:0:600' ]] || die 'Adoption refused: release marker must be a root-owned regular mode-600 file.'
+        marker_fields=$(RELEASE_MARKER="$old_record" ACTIVE_RELEASE="$old_current" REPO_ROOT="$repo_root" "$python_path" -I -c '
+import os,runpy
+validate=runpy.run_path(os.path.join(os.environ["REPO_ROOT"],"scanner/deployment_adoption.py"))["validate_release_marker"]
+version,digest=validate(os.environ["RELEASE_MARKER"],os.environ["ACTIVE_RELEASE"])
+print(version); print(digest)
+') || die 'Adoption refused: release marker is malformed or inconsistent.'
+        mapfile -t marker_values <<<"$marker_fields"
+        [[ ${#marker_values[@]} == 2 ]] || die 'Adoption refused: release marker did not validate.'
+        existing_version=${marker_values[0]}
+        existing_wheel_hash=${marker_values[1]}
+        old_runtime_unsafe=$(sudo /usr/bin/find "$old_current" -xdev \( -type f -o -type d \) \( ! -uid 0 -o -perm /022 \) -print -quit) || die 'Adoption refused: runtime ownership scan failed.'
+        [[ -z "$old_runtime_unsafe" ]] || die "Adoption refused: runtime contains non-root-owned or group/other-writable path: $old_runtime_unsafe"
+        sudo /usr/bin/test -f "$APT_HOOK" && sudo /usr/bin/test ! -L "$APT_HOOK" || die 'Adoption refused: APT hook must be a regular file.'
+        sudo /usr/bin/test -f "$APT_STATE" && sudo /usr/bin/test ! -L "$APT_STATE" || die 'Adoption refused: APT integration state must be a regular file.'
+        [[ $(sudo /usr/bin/stat -c '%F:%u:%a' "$APT_HOOK") == 'regular file:0:644' ]] || die 'Adoption refused: APT hook must be a root-owned mode-644 file.'
+        [[ $(sudo /usr/bin/stat -c '%F:%u:%a' "$APT_STATE") == 'regular file:0:644' ]] || die 'Adoption refused: APT integration state must be a root-owned mode-644 file.'
+        [[ $(sudo /usr/bin/stat -c '%s' "$APT_HOOK") -le 16384 ]] || die 'Adoption refused: APT hook exceeds the validation size limit.'
+        [[ $(sudo /usr/bin/stat -c '%s' "$APT_STATE") -le 16384 ]] || die 'Adoption refused: APT state exceeds the validation size limit.'
+        apt_hook_b64=$(sudo /usr/bin/base64 -w0 -- "$APT_HOOK") || die 'Adoption refused: APT hook cannot be read.'
+        apt_state_b64=$(sudo /usr/bin/base64 -w0 -- "$APT_STATE") || die 'Adoption refused: APT state cannot be read.'
+        apt_hook_hash=$(sudo /usr/bin/sha256sum "$APT_HOOK" | awk '{print $1}') || die 'Adoption refused: APT hook checksum could not be calculated.'
+        expected_python="$RUNTIME_ROOT/current/venv/bin/python"
+        APT_HOOK_B64="$apt_hook_b64" APT_STATE_B64="$apt_state_b64" EXPECTED_PYTHON="$expected_python" REPO_ROOT="$repo_root" "$python_path" -I -c '
+import base64,os,runpy
+validate=runpy.run_path(os.path.join(os.environ["REPO_ROOT"],"scanner/deployment_adoption.py"))["validate_apt_artifacts"]
+validate(base64.b64decode(os.environ["APT_HOOK_B64"],validate=True),base64.b64decode(os.environ["APT_STATE_B64"],validate=True),os.environ["EXPECTED_PYTHON"])
+' || die 'Adoption refused: APT state schema, hook checksum, interpreter, or hook content validation failed.'
+        for unit in "$SERVICE_NAME" "$TIMER_NAME"; do
+            unit_path="/etc/systemd/system/$unit"
+            sudo /usr/bin/test -f "$unit_path" && sudo /usr/bin/test ! -L "$unit_path" || die "Adoption refused: systemd unit must be a regular file: $unit"
+            [[ $(sudo /usr/bin/stat -c '%F:%u:%a' "$unit_path") == 'regular file:0:644' ]] || die "Adoption refused: systemd unit must be root-owned mode 644: $unit"
+        done
+        sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}')" = "$SERVICE_SHA256" || die 'Adoption refused: signature service hash differs from reviewed LinuxSecMonitor unit.'
+        sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$TIMER_NAME" | awk '{print $1}')" = "$TIMER_SHA256" || die 'Adoption refused: signature timer hash differs from reviewed LinuxSecMonitor unit.'
+        sudo /usr/bin/systemctl is-enabled --quiet "$TIMER_NAME" || die 'Adoption refused: signature timer is not enabled.'
+        sudo /usr/bin/systemctl is-active --quiet "$TIMER_NAME" || die 'Adoption refused: signature timer is not active.'
+        deployment_adoption=1
+        apt_was_present=1
+        systemd_was_present=1
+        existing_release=$old_current
+        existing_service_hash=$SERVICE_SHA256
+        existing_timer_hash=$TIMER_SHA256
+    fi
+fi
+if sudo /usr/bin/test -e "/etc/systemd/system/$SERVICE_NAME" && (( systemd_was_present == 0 )); then die 'An unrelated signature service already occupies the LinuxSecMonitor unit path; preserving it.'; fi
+if sudo /usr/bin/test -e "/etc/systemd/system/$TIMER_NAME" && (( systemd_was_present == 0 )); then die 'An unrelated signature timer already occupies the LinuxSecMonitor unit path; preserving it.'; fi
 
 sudo /usr/bin/mkdir -- "$STATE_DIR/.install.lock" 2>/dev/null || die 'Another installer is active or a stale install lock needs administrator review.'
 lock_owned=1
 backup_dir="$STATE_DIR/.rollback.$$"
 sudo /usr/bin/install -d -o root -g root -m 0700 -- "$backup_dir"
 if (( apt_was_present == 1 )); then
-    sudo /usr/bin/install -o root -g root -m 0600 -- "$RECEIPT" "$backup_dir/deployment.receipt"
+    if (( deployment_adoption == 1 )); then
+        printf 'format=1\nversion=%s\nwheel_sha256=%s\nrelease=%s\nservice_sha256=%s\ntimer_sha256=%s\n' \
+            "$existing_version" "$existing_wheel_hash" "$old_current" "$SERVICE_SHA256" "$TIMER_SHA256" >"$build_root/adopted.receipt"
+    else
+        sudo /usr/bin/install -o root -g root -m 0600 -- "$RECEIPT" "$backup_dir/deployment.receipt"
+    fi
+    sudo /usr/bin/install -o root -g root -m 0644 -- "$APT_HOOK" "$backup_dir/apt-hook"
+    sudo /usr/bin/install -o root -g root -m 0644 -- "$APT_STATE" "$backup_dir/apt-state"
     sudo /usr/bin/install -o root -g root -m 0644 -- "/etc/systemd/system/$SERVICE_NAME" "$backup_dir/$SERVICE_NAME"
     sudo /usr/bin/install -o root -g root -m 0644 -- "/etc/systemd/system/$TIMER_NAME" "$backup_dir/$TIMER_NAME"
+    if sudo /usr/bin/systemctl is-enabled --quiet "$TIMER_NAME"; then timer_was_enabled=1; fi
+    if sudo /usr/bin/systemctl is-active --quiet "$TIMER_NAME"; then timer_was_active=1; fi
+    timer_state_captured=1
+    if (( deployment_adoption == 1 )); then
+        adopt_tmp="$STATE_DIR/.deployment.receipt.adopt.$$"
+        sudo /usr/bin/install -o root -g root -m 0600 -- "$build_root/adopted.receipt" "$adopt_tmp"
+        sudo /usr/bin/ln -- "$adopt_tmp" "$RECEIPT" || die 'Adoption refused: deployment receipt appeared concurrently; preserving existing state.'
+        sudo /usr/bin/rm -- "$adopt_tmp"
+        [[ $(sudo /usr/bin/stat -c '%F:%u:%a' "$RECEIPT") == 'regular file:0:600' ]] || die 'Adoption failed: generated deployment receipt has unsafe ownership or mode.'
+        sudo /usr/bin/cmp -s -- "$RECEIPT" "$build_root/adopted.receipt" || die 'Adoption failed: generated deployment receipt did not validate.'
+        sudo /usr/bin/install -o root -g root -m 0600 -- "$RECEIPT" "$backup_dir/deployment.receipt"
+        adoption_receipt_written=1
+    fi
     backup_prepared=1
 fi
 stage_dir=$(sudo /usr/bin/mktemp -d "$STATE_DIR/.staging.XXXXXXXX")
@@ -279,10 +463,14 @@ runtime_cli_mode=$(sudo /usr/bin/stat -c '%a' "$release_dir/venv/bin/linuxsecmon
 (cd / && sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PYTHONNOUSERSITE=1 "$release_dir/venv/bin/python" -I -m main --doctor --json) >"$build_root/doctor.json" || die 'Installed runtime diagnostics failed.'
 
 swap="$RUNTIME_ROOT/.current.new.$$"
-sudo /usr/bin/ln -s -- "$release_dir" "$swap"
-sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current"
 activated=1
+sudo /usr/bin/ln -s -- "$release_dir" "$swap"
+activation_swap_created=1
+sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current"
+activation_swap_created=0
 
+wrapper_status_before=$(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration status --json) || die 'Could not inspect current user wrapper state before deployment.'
+snapshot_wrapper_state "$wrapper_status_before" || die 'Could not safely snapshot current user wrapper state.'
 wrapper_attempted=1
 (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null) || die 'Git wrapper installation failed.'
 export PATH="$HOME/.local/bin:$PATH"
