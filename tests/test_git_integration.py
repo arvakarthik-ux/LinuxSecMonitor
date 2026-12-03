@@ -6,6 +6,7 @@ import tempfile
 import subprocess
 import sys
 import shutil
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -17,6 +18,19 @@ from src.wrapper.core import CommandWrapper
 from src.wrapper.detection import RepositoryDetector
 from src.wrapper.approval import ApprovalManager
 from src.wrapper.git_clone import CloneInvocation, parse_clone_invocation
+from scanner.review import ReviewDecision
+
+
+@pytest.fixture(autouse=True)
+def _adapt_legacy_clone_prompts_to_shared_menu(monkeypatch):
+    """Keep token-flow tests focused; shared terminal behavior has its own tests."""
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision(
+            "continue" if kwargs.get("terminal") is not None and kwargs.get("continue_enabled") else "blocked",
+            None if kwargs.get("terminal") is not None else "interactive terminal unavailable",
+        ),
+    )
 from src.wrapper.scanners import repository_content_hash
 
 
@@ -424,7 +438,9 @@ def perform_clone(argv_tail, cwd, scan_side_effect, terminal, record=None):
     real_run = subprocess.run  # captured before the core subprocess.run patch
 
     def recording_run(safe_argv, **kwargs):
-        if record is not None:
+        if "cwd" not in kwargs or "env" not in kwargs:
+            return real_run(safe_argv, **kwargs)
+        if record is not None and Path(safe_argv[0]).name == "git":
             captured.append((safe_argv, kwargs))
         completed = real_run(
             safe_argv, cwd=kwargs["cwd"], check=False, shell=False,
@@ -432,13 +448,19 @@ def perform_clone(argv_tail, cwd, scan_side_effect, terminal, record=None):
         )
         return SimpleNamespace(returncode=completed.returncode)
 
-    with patch(
+    with patch.dict(os.environ, {"HOME": str(cwd)}), patch(
         "src.wrapper.approval.ApprovalManager.request_approval",
         side_effect=lambda **run_kwargs: pytest.fail(
             "post-clone review must not use the approval manager"),
     ), patch(
         "src.wrapper.scanners.ScannerOrchestrator.scan",
         side_effect=lambda root, **kwargs: scan_side_effect(root),
+    ), patch(
+        "src.wrapper.core.build_child_environment",
+        side_effect=lambda *, cwd: {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_TERMINAL_PROMPT": "0"},
+    ), patch(
+        "scanner.repository_security_scanner.assess_git_hook_config_coverage_with_reason",
+        return_value=("complete", [], "a" * 64, "complete", []),
     ), patch(
         "src.wrapper.core.subprocess.run", side_effect=recording_run,
     ):
@@ -519,6 +541,14 @@ class TestCloneInvocationParsing:
             ("git", "checkout", "main"), tmp_path).error is not None
         assert parse_clone_invocation((), tmp_path).error is not None
 
+    def test_global_config_options_before_clone_are_supported(self, tmp_path):
+        result = parse_clone_invocation(
+            ("git", "-c", "credential.helper=", "-c", "protocol.version=2", "clone", "https://example.test/org/repo.git"),
+            tmp_path,
+        )
+        assert result.error is None
+        assert result.destination == tmp_path / "repo"
+
     def test_explicit_destination_wins(self, tmp_path):
         invocation = self._parse([str(tmp_path / "seed"), "explicit"], tmp_path)
         assert invocation.error is None
@@ -536,6 +566,10 @@ class TestCloneInvocationParsing:
     def test_default_destination_file_uri(self, tmp_path):
         assert self._parse(["file:///abs/seed.git"], tmp_path).destination == \
             tmp_path / "seed"
+
+    def test_destination_path_traversal_is_rejected(self, tmp_path):
+        result = self._parse(["https://example.test/seed.git", "../outside"], tmp_path)
+        assert result.error is not None
 
     def test_default_destination_relative(self, tmp_path):
         # Real git derives the last component and places it in the cwd:
@@ -765,12 +799,12 @@ class TestCloneExecutionWorkflow:
         assert exit_code == expected
         assert exit_code != 0
 
-    def test_bare_clone_remains_on_disk_without_claimed_review(self, tmp_path, monkeypatch):
+    def test_bare_clone_is_blocked_before_download(self, tmp_path, monkeypatch):
         prompt_must_not_appear(monkeypatch)
         self._bare_mirror_case(
             tmp_path, ["clone", "--bare"], "bare-target", bare=True)
 
-    def test_mirror_clone_remains_on_disk_without_claimed_review(self, tmp_path, monkeypatch):
+    def test_mirror_clone_is_blocked_before_download(self, tmp_path, monkeypatch):
         prompt_must_not_appear(monkeypatch)
         self._bare_mirror_case(
             tmp_path, ["clone", "--mirror"], "mirror-target", bare=True)
@@ -791,11 +825,11 @@ class TestCloneExecutionWorkflow:
         )
 
         assert exit_code == 1
-        assert destination.is_dir()
-        assert not (destination / ".git").exists()
-        assert (destination / "HEAD").exists()
+        assert not destination.exists()
+        assert not scan_calls
+        assert not captured_calls
 
-    def test_original_argv_cwd_and_exit_status_preserved(self, tmp_path):
+    def test_clone_adds_no_checkout_then_scans_before_run_acceptance(self, tmp_path):
         source = tmp_path / "source-repo"
         _make_source_repo(source)
         cwd = tmp_path / "run"
@@ -810,9 +844,31 @@ class TestCloneExecutionWorkflow:
         assert len(captured) == 1
         safe_argv, kwargs = captured[0]
         assert safe_argv[0].endswith("/git")
-        assert tuple(safe_argv[1:]) == ("clone", str(source), "target")
+        assert tuple(safe_argv[1:]) == ("clone", str(source), "target", "--no-checkout")
         assert kwargs["shell"] is False
         assert Path(kwargs["cwd"]) == cwd.resolve(strict=False)
+
+    def test_clone_smudge_filter_is_not_executed_before_review(self, tmp_path):
+        source = tmp_path / "source-repo"
+        _make_source_repo(source)
+        (source / ".gitattributes").write_text("file.txt filter=fixture\n", encoding="utf-8")
+        subprocess.run([SYSTEM_GIT, "-C", str(source), "add", ".gitattributes"], check=True, capture_output=True)
+        subprocess.run([SYSTEM_GIT, "-C", str(source), "commit", "-q", "-m", "attributes"], check=True, capture_output=True)
+        cwd = tmp_path / "run"
+        cwd.mkdir()
+        marker = tmp_path / "smudge-ran"
+        smudge = f"sh -c 'touch {marker}; cat'"
+
+        scan_calls = []
+        exit_code, _ = perform_clone(
+            ["clone", "-c", "filter.fixture.required=true", "-c", f"filter.fixture.smudge={smudge}", str(source), "target"],
+            cwd, lambda root: scan_calls.append(root) or complete_scan_side_effect(root), _QueueTerminal(["RUN\n"]),
+        )
+
+        assert exit_code == 1
+        assert not scan_calls
+        assert not marker.exists()
+        assert (cwd / "target" / "file.txt").read_text(encoding="utf-8") == "seed content\n"
 
 
 def _review_wrapper(destination, terminal):
@@ -828,7 +884,10 @@ class TestCloneReviewFailClosed:
 
     def _review(self, destination, scan_side_effect, terminal):
         wrapper = _review_wrapper(destination, terminal)
-        with patch(
+        with patch.dict(os.environ, {"HOME": str(Path(destination).parent)}), patch(
+            "scanner.repository_security_scanner.assess_git_hook_config_coverage_with_reason",
+            return_value=("complete", [], "a" * 64, "complete", []),
+        ), patch(
             "src.wrapper.scanners.ScannerOrchestrator.scan",
             side_effect=lambda root, **kwargs: scan_side_effect(Path(root)),
         ):
@@ -847,6 +906,58 @@ class TestCloneReviewFailClosed:
         assert POST_CLONE_PROMPT in "\n".join(terminal.prompts)
         captured = capsys.readouterr()
         assert "snapshot review accepted" in captured.err
+
+    def test_allowlisted_repository_suppresses_heuristics_for_exact_snapshot(self, tmp_path, monkeypatch, capsys):
+        destination = self._destination(tmp_path)
+        content_hash = repository_content_hash(destination)
+        monkeypatch.setattr(
+            "scanner.allowlist.load_hashes",
+            lambda: frozenset({"sha256:" + content_hash}),
+        )
+
+        def scan_with_finding(root):
+            result = complete_scan_side_effect(root)
+            result["security"]["findings"] = [{
+                "rule_id": "risky-install-script", "severity": "medium",
+                "path": "setup.py", "line_number": 2,
+                "evidence": "review lead", "explanation": "inspect",
+            }]
+            return result
+
+        exit_code = self._review(
+            destination, scan_with_finding, _QueueTerminal(["RUN\n"]))
+
+        assert exit_code == 0
+        output = capsys.readouterr().err
+        assert "✓ Previously reviewed (hash: " + content_hash[:12] + "...)" in output
+        assert "risky-install-script" not in output
+
+    def test_remember_choice_prints_separate_root_command_after_run_approval(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        destination = self._destination(tmp_path)
+        from scanner.review import ReviewDecision
+        monkeypatch.setattr(
+            "scanner.review.interactive_review",
+            lambda **kwargs: ReviewDecision("continue", remember=True),
+        )
+
+        def scan_with_finding(root):
+            result = complete_scan_side_effect(root)
+            result["security"]["findings"] = [{
+                "rule_id": "risky-install-script", "severity": "medium",
+                "path": "setup.py", "line_number": 2,
+                "evidence": "review lead", "explanation": "inspect",
+            }]
+            return result
+
+        exit_code = self._review(
+            destination, scan_with_finding, _QueueTerminal(["RUN\n"]))
+
+        assert exit_code == 0
+        output = capsys.readouterr().err
+        assert "To remember this review" in output
+        assert "sudo linuxsecmonitor allowlist add sha256:" in output
 
     def test_incomplete_coverage_blocks_before_prompt(self, tmp_path, monkeypatch):
         destination = self._destination(tmp_path)
@@ -949,11 +1060,14 @@ class TestCloneReviewFailClosed:
             destination, complete_scan_side_effect, _InterruptTerminal())
         assert exit_code == 3
 
-    def test_no_tty_never_accepts(self, tmp_path, monkeypatch):
+    def test_no_tty_never_accepts(self, tmp_path, monkeypatch, capsys):
         destination = self._destination(tmp_path)
         monkeypatch.setattr(
             "builtins.open",
             lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no tty")),
+        )
+        monkeypatch.setattr(
+            "scanner.policy.DEFAULT_POLICY_PATH", tmp_path / "missing-policy.json",
         )
         wrapper = _review_wrapper(destination, None)
         with patch(
@@ -961,7 +1075,14 @@ class TestCloneReviewFailClosed:
             side_effect=complete_scan_side_effect,
         ):
             exit_code = wrapper._review_cloned_repository(destination)
-        assert exit_code == 3
+        assert exit_code == 1
+        import json
+        lines = capsys.readouterr().err.splitlines()
+        assert len(lines) == 1
+        result = json.loads(lines[0])
+        assert result["status"] == "error"
+        assert result["operation"] == "git-clone"
+        assert "report" in result
 
     def test_high_finding_is_displayed_and_run_accepts(self, tmp_path, capsys):
         destination = self._destination(tmp_path)

@@ -36,7 +36,7 @@ def test_install_enable_disable_uninstall_are_repeatable_and_preserve_other_conf
     assert install_apt_hook(apt_conf_dir=apt, state_dir=state, python="/usr/bin/python3")["status"] == "enabled"
     assert install_apt_hook(apt_conf_dir=apt, state_dir=state, python="/usr/bin/python3")["status"] == "enabled"
     assert (apt / HOOK_NAME).stat().st_mode & 0o777 == 0o644
-    assert (state / STATE_NAME).stat().st_mode & 0o777 == 0o600
+    assert (state / STATE_NAME).stat().st_mode & 0o777 == 0o644
     assert disable_apt_hook(apt_conf_dir=apt, state_dir=state)["status"] == "disabled"
     assert disable_apt_hook(apt_conf_dir=apt, state_dir=state)["status"] == "disabled"
     assert enable_apt_hook(apt_conf_dir=apt, state_dir=state)["status"] == "enabled"

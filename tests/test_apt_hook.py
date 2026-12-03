@@ -12,6 +12,19 @@ from types import SimpleNamespace
 import pytest
 
 from scanner import apt_hook
+from scanner.review import ReviewDecision
+
+
+@pytest.fixture(autouse=True)
+def _stub_hash_and_shared_menu_for_transaction_unit_tests(monkeypatch):
+    monkeypatch.setattr(apt_hook, "_sha256_verified", lambda path, identity: "sha256:" + "a" * 64)
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision(
+            "continue" if kwargs.get("terminal") is not None else "blocked",
+            None if kwargs.get("terminal") is not None else "interactive terminal unavailable",
+        ),
+    )
 from scanner.malware_scanner import (
     MalwareAssessment, MalwareDetection, MaintainerScriptFinding, MAX_PACKAGE_BYTES,
 )
@@ -255,7 +268,57 @@ def test_clean_transaction_scans_every_archive_but_cancels_without_terminal(monk
     assert "Planned package: demo — target 1 amd64; archive inspection required" in output
     assert "Planned package: other — target 1 amd64; archive inspection required" in output
     assert "does not guarantee" in output
-    assert "explicit terminal approval was not received" in output
+    assert "no controlling terminal" in output
+
+
+def test_headless_policy_allows_only_matching_complete_clean_archives(monkeypatch, tmp_path):
+    from scanner.policy import HeadlessPolicy
+
+    monkeypatch.setattr(
+        apt_hook, "load_policy",
+        lambda _path: HeadlessPolicy(
+            auto_allow_hashes=frozenset({"sha256:" + "a" * 64}), configured=True,
+        ),
+    )
+    code, output, scanned = _run(
+        monkeypatch, [_install_record("/cache/headless.deb")],
+    )
+    assert code == 0
+    assert len(scanned) == 1
+    assert '"status": "approved"' in output
+
+
+def test_apt_package_cache_reuses_complete_scan_for_exact_hash(monkeypatch, tmp_path):
+    from scanner.content_cache import ContentScanCache
+
+    _install_path_validation(monkeypatch)
+    cache_dir = tmp_path / "shared-cache"
+    cache_dir.mkdir()
+    cache_dir.chmod(0o1777)
+    monkeypatch.setattr(
+        apt_hook, "ContentScanCache",
+        lambda path: ContentScanCache(path, require_root_owned=False),
+    )
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    calls = []
+
+    def scanner(_path):
+        calls.append(True)
+        return _assessment()
+
+    first = StringIO()
+    second = StringIO()
+    for output in (first, second):
+        assert apt_hook.run_apt_preinstall_hook(
+            stream=BytesIO(_protocol(_install_record("/cache/cacheable.deb"))),
+            terminal=None,
+            scanner=scanner,
+            output=output,
+            cache_dir=cache_dir,
+        ) == 1  # no TTY or headless approval policy
+    assert len(calls) == 1, first.getvalue()
+    assert "cache_hits=0" in first.getvalue()
+    assert "cache_hits=1" in second.getvalue()
 
 
 def test_clean_transaction_requires_exact_terminal_approval(monkeypatch):
@@ -268,6 +331,42 @@ def test_clean_transaction_requires_exact_terminal_approval(monkeypatch):
     assert [path.name for path in scanned] == ["clean.deb"]
     assert "no known detection" in output
     assert "Explicit INSTALL approval received" in output
+
+
+def test_shared_apt_menu_contains_aggregate_stats_and_signature_freshness(
+    monkeypatch,
+):
+    captured = {}
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: captured.update(kwargs) or ReviewDecision("continue"),
+    )
+    monkeypatch.setattr(
+        "scanner.signature_info.signature_info",
+        lambda: {
+            "signature_version": "123",
+            "signature_date": "2025-01-01",
+            "engine_version": "ClamAV test",
+            "age_days": 600,
+        },
+    )
+    code, _output, _scanned = _run(
+        monkeypatch,
+        [_install_record("/cache/clean.deb")],
+        answer="INSTALL\n",
+    )
+    assert code == 0
+    report = captured["report"]
+    assert "LinuxSecMonitor security review" in report
+    assert "Operation: APT install" in report
+    assert "Packages discovered: 1" in report
+    assert "Packages scanned: 1" in report
+    assert "Packages skipped or incomplete: 0" in report
+    assert "Malware detections: 0" in report
+    assert "Signature version: 123" in report
+    assert "Signature date: 2025-01-01" in report
+    assert "Engine version: ClamAV test" in report
+    assert "600 days old (over seven days)" in report
 
 
 def test_vulnerability_assessment_aggregates_all_archives_before_approval(monkeypatch):
@@ -384,15 +483,109 @@ def test_maintainer_script_review_lead_requires_exact_approval(
         assert "Explicit INSTALL approval" in output
 
 
-def test_apt_report_explicitly_shows_incomplete_coverage():
-    rendered = apt_hook._render_assessment("/cache/package.deb", {
-        "status": "incomplete", "scanner": "ClamAV clamscan",
-        "coverage_complete": False, "package": {}, "detections": [],
-        "limitations": ["timed out"],
-    })
-    assert "Status: incomplete" in rendered
-    assert "Coverage complete: no" in rendered
-    assert "Coverage limitation: timed out" in rendered
+def test_allowlisted_apt_archive_suppresses_heuristic_only_after_complete_clean_scan(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="download-piped-to-shell", severity="high",
+        path="control/postinst", line_number=4,
+        evidence="A selected risky-command pattern matched; command text is omitted.",
+        explanation="Inspect this package script.",
+    )
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda: frozenset({"sha256:" + "b" * 64}),
+    )
+    monkeypatch.setattr(
+        apt_hook, "_sha256_verified",
+        lambda path, identity: "sha256:" + "b" * 64,
+    )
+
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/review.deb")], answer="INSTALL\n",
+        script_findings_by_name={"review.deb": [finding]},
+    )
+
+    assert code == 0
+    assert "✓ Previously reviewed (hash: bbbbbbbbbbbb...)" in output
+    assert "download-piped-to-shell" not in output
+    assert "Explicit INSTALL approval" in output
+
+
+def test_apt_allowlist_never_suppresses_confirmed_malware(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda: frozenset({"sha256:" + "a" * 64}),
+    )
+
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/detected.deb")],
+        statuses={"detected.deb": "detected"}, answer="INSTALL\n",
+        script_findings_by_name={"detected.deb": [finding]},
+    )
+
+    assert code == 1
+    assert "CONFIRMED MALWARE" in output
+    assert "heuristic-review" in output
+    assert "Previously reviewed (hash:" not in output
+    assert "CONTINUE is disabled" in output
+
+
+def test_apt_allowlist_never_suppresses_incomplete_heuristic_scan(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda: frozenset({"sha256:" + "a" * 64}),
+    )
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/incomplete-review.deb")],
+        statuses={"incomplete-review.deb": "incomplete"},
+        script_findings_by_name={"incomplete-review.deb": [finding]},
+    )
+    assert code == 1
+    assert "heuristic-review" in output
+    assert "Previously reviewed (hash:" not in output
+    assert "incomplete coverage" in output
+
+
+def test_apt_remember_request_prints_command_only_after_install_approval(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision("continue", remember=True),
+    )
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/remind-me.deb")], answer="INSTALL\n",
+        script_findings_by_name={"remind-me.deb": [finding]},
+    )
+    assert code == 0
+    assert "To remember this review" in output
+    assert "sudo linuxsecmonitor allowlist add sha256:" in output
+
+
+def test_apt_remember_request_is_not_emitted_when_install_is_cancelled(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision("continue", remember=True),
+    )
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/remind-cancel.deb")], answer="CANCEL\n",
+        script_findings_by_name={"remind-cancel.deb": [finding]},
+    )
+    assert code == 1
+    assert "To remember this review" not in output
 
 
 def test_apt_report_explicitly_shows_incomplete_coverage():
@@ -406,15 +599,68 @@ def test_apt_report_explicitly_shows_incomplete_coverage():
     assert "Coverage limitation: timed out" in rendered
 
 
-def test_detection_requires_exact_terminal_approval(monkeypatch):
+def test_blocked_apt_menu_shows_removal_commands_for_successfully_scanned_archives(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: captured.update(kwargs),
+    )
+    results = [
+        ("/cache/demo package.deb", {
+            "status": "detected", "coverage_complete": True,
+        }, True),
+        ("/cache/skipped.deb", {
+            "status": "incomplete", "coverage_complete": False,
+        }, False),
+    ]
+
+    apt_hook._show_blocked_menu(
+        StringIO(), report="Review details", reason="malware detected", results=results,
+    )
+
+    assert "Review details" in captured["report"]
+    assert "sudo rm -f -- '/var/cache/apt/archives/demo package.deb'" in captured["report"]
+    assert "/var/cache/apt/archives/skipped.deb" not in captured["report"]
+    assert captured["continue_enabled"] is False
+
+
+def test_apt_cache_removal_commands_are_valid_for_multiple_archive_names():
+    results = [
+        (f"/cache/{name}", {"status": "no_detection", "coverage_complete": True}, True)
+        for name in ("first.deb", "second package.deb")
+    ]
+
+    rendered = apt_hook._render_delete_commands(results)
+
+    assert "sudo rm -f -- /var/cache/apt/archives/first.deb \\\n  '/var/cache/apt/archives/second package.deb'" in rendered
+    assert "+  '/var/cache" not in rendered
+
+
+def test_apt_report_explicitly_shows_incomplete_coverage():
+    rendered = apt_hook._render_assessment("/cache/package.deb", {
+        "status": "incomplete", "scanner": "ClamAV clamscan",
+        "coverage_complete": False, "package": {}, "detections": [],
+        "limitations": ["timed out"],
+    })
+    assert "Status: incomplete" in rendered
+    assert "Coverage complete: no" in rendered
+    assert "Coverage limitation: timed out" in rendered
+
+
+def test_detection_blocks_even_with_exact_terminal_approval(monkeypatch):
+    monkeypatch.setattr(
+        apt_hook, "_prompt_for_detection",
+        lambda terminal=None: pytest.fail("malware detection must never reach approval"),
+    )
     code, output, scanned = _run(
         monkeypatch, [_install_record("/cache/detected.deb")],
         statuses={"detected.deb": "detected"}, answer="INSTALL\n",
     )
-    assert code == 0
+    assert code == 1
     assert len(scanned) == 1
     assert "Test.Signature" in output
-    assert "Explicit INSTALL approval" in output
+    assert "CONTINUE is disabled" in output
+    assert "Explicit INSTALL approval" not in output
 
 
 def test_mixed_clean_and_detected_archives_are_all_scanned_before_approval(monkeypatch):
@@ -424,12 +670,13 @@ def test_mixed_clean_and_detected_archives_are_all_scanned_before_approval(monke
         statuses={"detected.deb": "detected"},
         answer="INSTALL\n",
     )
-    assert code == 0
+    assert code == 1
     assert [path.name for path in scanned] == ["clean.deb", "detected.deb"]
     assert output.count("Status:") == 3
     assert "Transaction vulnerability assessment:" in output
     assert "Test.Signature" in output
-    assert "Explicit INSTALL approval" in output
+    assert "CONTINUE is disabled" in output
+    assert "Explicit INSTALL approval" not in output
 
 
 @pytest.mark.parametrize("answer", ["install\n", "INSTALL \n", "no\n", ""])
@@ -449,7 +696,7 @@ def test_detection_without_tty_is_blocked(monkeypatch):
         statuses={"detected.deb": "detected"},
     )
     assert code == 1
-    assert "explicit terminal approval was not received" in output
+    assert "CONTINUE is disabled" in output
 
 
 def test_prompt_requires_explicit_terminal_and_never_opens_one_implicitly(monkeypatch):

@@ -788,6 +788,45 @@ def _render_diagnostics_text(report: dict[str, object]) -> str:
     else:
         lines.append(f"Configured APT Pre-Install-Pkgs hooks: {pre_install}")
         lines.append(f"Configured APT Pre-Invoke hooks: {pre_invoke}")
+    registration = report.get("apt_hook_registration")
+    if isinstance(registration, dict):
+        lines.append(f"LinuxSecMonitor APT hook registration: {registration.get('status', 'unknown')}")
+        lines.append(f"Effective APT hook order: {registration.get('effective_order', 'unknown')}")
+        protocol = registration.get("protocol_version")
+        lines.append(f"APT hook protocol version: {protocol if protocol is not None else 'unverified'}")
+    allowlist = report.get("allowlist")
+    if isinstance(allowlist, dict):
+        lines.append(
+            f"Hash allowlist: {allowlist.get('status', 'unknown')} "
+            f"({allowlist.get('entry_count', 'unknown')} entries)"
+        )
+        if allowlist.get("error"):
+            lines.append(
+                f"Allowlist diagnostic: {allowlist.get('message') or allowlist['error']}"
+            )
+    wrappers = report.get("wrapper_integration")
+    if isinstance(wrappers, dict):
+        lines.append(
+            f"Git wrapper: {wrappers.get('git_shim', wrappers.get('status', 'unknown'))}"
+        )
+        lines.append(f"GitHub CLI wrapper: {wrappers.get('gh_shim', 'unknown')}")
+        lines.append(
+            f"Wrapper shell configuration: "
+            f"{'present' if wrappers.get('shell_rc_configured') is True else 'missing or unavailable'}"
+        )
+        if wrappers.get("message"):
+            lines.append(f"Wrapper diagnostic: {wrappers['message']}")
+    timer = report.get("signature_timer")
+    if isinstance(timer, dict):
+        lines.append(f"Signature update service and timer: {timer.get('status', 'unknown')}")
+        for name in ("service", "timer"):
+            unit = timer.get(name)
+            if isinstance(unit, dict):
+                lines.append(
+                    f"  {name}: load={unit.get('load_state', 'unknown')}, "
+                    f"active={unit.get('active_state', 'unknown')}, "
+                    f"enabled={unit.get('unit_file_state', 'unknown')}"
+                )
     limitations = report.get("limitations")
     if isinstance(limitations, list):
         lines.extend(f"Limitation: {item}" for item in limitations)
@@ -1476,6 +1515,20 @@ def _run_wrapper_integration(action: str, *, json_output: bool, stdout: TextIO) 
 
 def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
     """Run the CLI and return a process exit status."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:2] == ["allowlist", "add"]:
+        allowlist_parser = argparse.ArgumentParser(prog="linuxsecmonitor allowlist add")
+        allowlist_parser.add_argument("hash")
+        allowlist_parser.add_argument("--reason", required=True)
+        allowlist_args = allowlist_parser.parse_args(raw_argv[2:])
+        try:
+            from scanner.allowlist import AllowlistError, add_hash
+            add_hash(allowlist_args.hash, allowlist_args.reason)
+        except Exception as exc:
+            print(f"Allowlist update failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print("Allowlist entry added. Confirmed malware detections remain blocked.", file=stdout)
+        return 0
     parser = argparse.ArgumentParser(description="Collect basic Linux system and package inventory data.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON instead of a text report.")
     parser.add_argument("-o", "--output", type=Path, help="Write JSON to this file (requires --json).")
@@ -1653,6 +1706,12 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
             and result.get("python_supported") is True
             and result.get("package_inventory_ready") is True
             and result.get("deb_scan_prerequisites_available") is True
+            and (result.get("allowlist") or {}).get("status") != "error"
+            and (result.get("apt_hook_registration") or {}).get("status") not in {"conflict", "error"}
+            and (result.get("wrapper_integration") or {}).get("status") not in {
+                "partial_or_broken", "error",
+            }
+            and (result.get("signature_timer") or {}).get("status") != "error"
         ) else 1
     if args.scan_repo and args.output and _output_is_inside_repository(args.output, args.scan_repo):
         print("Could not write JSON output inside the repository being scanned.", file=sys.stderr)

@@ -33,6 +33,7 @@ class CloneInvocation:
     bare: bool
     mirror: bool
     error: str | None
+    destination_argument: str | None = None
 
 
 # Long options that always consume a value: attached via '=' or the next argv
@@ -133,9 +134,37 @@ def _default_destination_name(repository: str) -> str | None:
 def _resolve_destination(base: Path, destination_arg: str) -> Path | None:
     """Resolve a destination argument relative to ``base`` without expanding ``~``."""
     try:
-        return (base / destination_arg).resolve(strict=False)
+        candidate = Path(destination_arg)
+        if ".." in candidate.parts:
+            return None
+        resolved = (base / candidate).resolve(strict=False)
+        if resolved == Path("/"):
+            return None
+        return resolved
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def git_subcommand_index(argv: Sequence[str]) -> int | None:
+    """Return the git subcommand position after supported global options."""
+    if not argv or Path(argv[0]).name.lower() != "git":
+        return None
+    value_options = {"-c", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+    boolean_options = {"--bare", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--icase-pathspecs"}
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token in value_options:
+            index += 2
+        elif any(token.startswith(option + "=") for option in value_options if option.startswith("--")):
+            index += 1
+        elif token in boolean_options:
+            index += 1
+        elif token.startswith("-"):
+            return None
+        else:
+            return index
+    return None
 
 
 def parse_clone_invocation(argv: Sequence[str], cwd: str | Path) -> CloneInvocation:
@@ -155,10 +184,15 @@ def parse_clone_invocation(argv: Sequence[str], cwd: str | Path) -> CloneInvocat
         return _error("git clone requires a repository argument")
     if Path(argv[0]).name.lower() != "git":
         return _error("not a git invocation")
-    if argv[1] != "clone":
+
+    # GitHub CLI and credential helpers commonly add global ``git -c``
+    # options before the subcommand. Parse those for classification while the
+    # caller still executes the original argv unchanged.
+    subcommand = git_subcommand_index(argv)
+    if subcommand is None or subcommand >= len(argv) or argv[subcommand] != "clone":
         return _error("not a git clone invocation")
 
-    tokens = list(argv[2:])
+    tokens = list(argv[subcommand + 1:])
     positionals: list[str] = []
     bare = False
     mirror = False
@@ -261,4 +295,5 @@ def parse_clone_invocation(argv: Sequence[str], cwd: str | Path) -> CloneInvocat
         bare=bare,
         mirror=mirror,
         error=None,
+        destination_argument=destination_arg,
     )

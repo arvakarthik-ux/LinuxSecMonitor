@@ -225,6 +225,19 @@ def build_unified_report(scan: dict[str, Any]) -> dict[str, Any]:
     if snapshot_failure_category not in SAFE_SNAPSHOT_ERROR_CATEGORIES:
         snapshot_failure_category = None
 
+    inventory_result = scan.get("inventory", {}) or {}
+    malware_result = scan.get("malware", {}) or {}
+    inventory_summary = {
+        key: inventory_result.get(key)
+        for key in ("files_observed", "files_scanned", "files_skipped")
+        if type(inventory_result.get(key)) is int and inventory_result.get(key) >= 0
+    }
+    malware_summary = {
+        key: malware_result.get(key)
+        for key in ("files_scanned", "entries_skipped")
+        if type(malware_result.get(key)) is int and malware_result.get(key) >= 0
+    }
+
     report = {
         "repository": scan.get("repository"),
         "repository_content_hash": scan.get("repository_content_hash"),
@@ -251,6 +264,8 @@ def build_unified_report(scan: dict[str, Any]) -> dict[str, Any]:
         ],
         "repository_changed_during_scan": scan.get("repository_changed_during_scan", False),
         "scan_duration_seconds": scan.get("scan_duration_seconds", 0),
+        "inventory_summary": inventory_summary,
+        "malware_summary": malware_summary,
     }
     return redact_sensitive(report)
 
@@ -260,13 +275,68 @@ def render_json(report: dict[str, Any]) -> str:
 
 
 def render_terminal(report: dict[str, Any]) -> str:
+    from scanner.signature_info import freshness_warning, signature_info
+
+    signatures = signature_info()
     lines = [
         "LinuxSecMonitor repository security report",
         f"Repository: {report.get('repository')}",
         f"Content hash: {report.get('repository_content_hash')}",
         f"Coverage complete: {report.get('coverage_complete')}",
         f"Scan duration: {report.get('scan_duration_seconds')} seconds",
+        f"Signature version: {signatures.get('signature_version') or 'unavailable'}",
+        f"Signature date: {signatures.get('signature_date') or 'unavailable'}",
+        f"Engine version: {signatures.get('engine_version') or 'unavailable'}",
     ]
+    if report.get("allowlisted") is True:
+        digest = report.get("allowlisted_hash")
+        short_digest = digest[7:19] if isinstance(digest, str) and digest.startswith("sha256:") else "unknown"
+        lines.append(f"✓ Previously reviewed (hash: {short_digest}...)")
+        suppressed = report.get("suppressed_security_findings")
+        if isinstance(suppressed, list):
+            lines.append(f"Previously reviewed heuristic findings suppressed: {len(suppressed)}")
+    if report.get("allowlist_unavailable") is True:
+        lines.append("Allowlist unavailable; heuristic findings were not suppressed.")
+    inventory = report.get("inventory_summary", {})
+    malware = report.get("malware_summary", {})
+    if isinstance(inventory, dict):
+        if type(inventory.get("files_observed")) is int:
+            lines.append(f"Files discovered: {inventory['files_observed']}")
+        if type(inventory.get("files_scanned")) is int:
+            lines.append(f"Files inventoried: {inventory['files_scanned']}")
+        if type(inventory.get("files_skipped")) is int:
+            lines.append(f"Inventory files skipped: {inventory['files_skipped']}")
+    if isinstance(malware, dict):
+        if type(malware.get("files_scanned")) is int:
+            lines.append(f"Files malware-scanned: {malware['files_scanned']}")
+        if type(malware.get("entries_skipped")) is int:
+            lines.append(f"Malware scan entries skipped: {malware['entries_skipped']}")
+    warning = freshness_warning(signatures)
+    if warning:
+        lines.append(warning)
+    if report.get("coverage_complete") is not True:
+        assessment = "INCOMPLETE — no safety conclusion"
+    elif report.get("malware_findings"):
+        assessment = "MALWARE DETECTED — do not continue"
+    elif report.get("allowlisted") is True:
+        assessment = "REVIEWED EXCEPTION — heuristic findings were previously reviewed; this is not a safety guarantee"
+    elif report.get("security_findings"):
+        assessment = "REVIEW REQUIRED — security findings are present"
+    else:
+        assessment = "SAFE — no known malware detection; this is not a safety guarantee"
+    lines.append(f"Overall assessment: {assessment}")
+    for finding in report.get("malware_findings", []):
+        name = finding.get("name", "unknown")
+        path = finding.get("path", "unknown")
+        lines.extend((
+            f"CONFIRMED MALWARE: {name}",
+            "  What is it? A ClamAV signature match for a known malware pattern.",
+            "  What can it do? The scanner does not establish this sample's behavior.",
+            "  How is it harmful? Unknown from the available detection information.",
+            f"  Affected file: {path}",
+            "  Severity: Critical.",
+            "  Recommended action: Do not run or install this repository content.",
+        ))
     for finding in report.get("findings", []):
         location = finding.get("path", "")
         if finding.get("line_number") is not None:

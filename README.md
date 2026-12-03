@@ -1,5 +1,151 @@
 # LinuxSecMonitor
 
+## Protected system installation
+
+For a new supported Kali, Debian, or Ubuntu host, the project installer builds
+the wheel as the normal user, validates it, then asks for administrator
+authorization to install the protected runtime and integrations:
+
+```bash
+./install.sh
+```
+
+The installer requires Python 3.11+, pip/setuptools/venv, Git, `apt-get`,
+`dpkg-deb`, ClamAV (`clamscan` and `freshclam`), systemd, and `sudo`. It installs
+the runtime under `/opt/linuxsecmonitor`, configures the APT hook and user Git
+wrappers (including `gh repo clone`), and enables the weekly signature timer.
+The source checkout remains separate. The installer has source-level and
+unprivileged wheel-build coverage; a fresh protected host installation has
+not been exercised in this development session.
+
+Check the installation with:
+
+```bash
+/opt/linuxsecmonitor/current/venv/bin/linuxsecmonitor --doctor
+/opt/linuxsecmonitor/current/venv/bin/linuxsecmonitor --apt-integration status
+/opt/linuxsecmonitor/current/venv/bin/linuxsecmonitor --wrapper-integration status
+```
+
+`--doctor` also reports signature freshness, cache health, allowlist
+integrity, the APT ownership receipt, effective hook order, and protocol version. A registered hook is
+reported as conflicting if it is not first or does not request protocol v3.
+
+Run `./uninstall.sh` and type exactly `UNINSTALL` to remove receipt-verified
+LinuxSecMonitor integration files and releases. It checks the active runtime
+and unit receipts before removal, and preserves reports, caches, policy,
+allowlist, and APT archives. Re-run `./install.sh` after reviewing source
+changes to deploy an updated protected runtime.
+
+The installed review flow uses one shared two-choice terminal menu for Git
+and APT: **STOP & DELETE** or **CONTINUE**. Continue remains disabled for
+confirmed malware, incomplete coverage, scanner failures, and stale review
+state. A clean scan means only that the configured scanner found no known
+detection in the scanned content. **A clean scan does not guarantee that a
+file or package is safe.** When malware
+is reported, the interface shows the scanner name, affected path, Critical
+severity, short behavior/harm explanation, and a recommendation. Behavior is
+marked unknown when scanner evidence does not establish it.
+
+For automation, `/etc/linuxsecmonitor/policy.json` is root-owned configuration.
+Missing or invalid policy fails closed. A hash entry can pre-approve only the
+same completely scanned, clean Git snapshot or every clean APT archive in a
+transaction; it cannot override a malware detection or scanner error. Example:
+
+```json
+{"mode":"fail-closed","auto_allow_hashes":["sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"json_output":true}
+```
+
+The CLI for recording an administrator-reviewed exception is:
+
+```bash
+sudo linuxsecmonitor allowlist add sha256:<64-lowercase-hex-digits> --reason "reviewed internal build"
+```
+
+Allowlist records are audited under `/var/log/linuxsecmonitor/allowlist.log`.
+The protected root-owned allowlist is readable by scanners and writable only
+by root. An exact SHA-256 match can suppress static heuristic findings for a
+completely scanned, clean APT archive or Git repository snapshot. It does not
+suppress confirmed ClamAV malware, vulnerability findings, scanner errors, or
+incomplete coverage. A corrupt or untrusted allowlist is reported and causes
+findings to remain visible.
+
+When heuristic findings are present, the shared menu offers a nested
+`Remember this decision` confirmation after **CONTINUE** is selected. After
+the normal exact `INSTALL` or `RUN` approval, LinuxSecMonitor prints a
+`sudo linuxsecmonitor allowlist add ...` command. The scan process does not
+elevate or write the allowlist; running that command separately asks for root
+authorization and records an audit event.
+
+Threat model summary: the scanners inspect downloaded `.deb` contents and
+cloned repository files before the corresponding reviewed workflow continues.
+They do not contain kernel exploits or runtime zero-days, detect post-install
+downloaders such as `npm install` or `pip install`, prevent package maintainer
+scripts that run after APT approval, establish trust in the first `install.sh`
+download, or protect hardware and firmware. See [THREAT_MODEL.md](THREAT_MODEL.md)
+for assumptions and boundaries.
+
+Signature version, date, and engine version appear in scan reports when
+ClamAV provides them; dates over seven days old are warned about, matching
+ClamAV's own scan rejection threshold. The weekly
+systemd timer is `linuxsecmonitor-signatures.timer`; inspect it with:
+
+```bash
+systemctl status linuxsecmonitor-signatures.timer
+```
+
+APT package scans and Git repository reviews use the content-addressed cache
+layer under `/var/cache/linuxsecmonitor`, keyed by SHA-256 and scanner/signature
+identity, with a seven-day TTL. The root-owned sticky cache parent contains
+private per-account directories; only complete validated results are reused.
+Git cache hits still recheck the repository hash and effective hook
+configuration before review. The APT archive result and Git repository report
+formats remain separate. A local cache lookup test completes in under one
+second. A synthetic 100 MiB `.deb` benchmark on Kali 7.2.15-1kali1 (KVM guest,
+2 visible CPUs, Intel i5-12450HX host, Python 3.14.10, ClamAV 1.4.6) took
+35.640 seconds for the cold scan. ClamAV rejected the scan because its
+database was older than seven days, so the result was incomplete and no valid
+warm result could be measured or cached. The cold target (<30 seconds) was
+missed; warm-cache, repository, multiple-file, and concurrent scan timings
+remain unverified. Do not interpret this measurement as a clean scan or as a
+safety guarantee.
+
+### Using the installed integrations
+
+After installation, use the normal commands:
+
+```bash
+git clone https://github.com/OWNER/REPOSITORY.git
+gh repo clone OWNER/REPOSITORY
+sudo apt install PACKAGE
+```
+
+The Git wrapper requests `--no-checkout`, then materializes the tree with
+system/global filters, hooks, and fsmonitor disabled before scanning; GitHub
+CLI clone forwards its Git clone flags through the same safe materialization
+step. A repository that declares external Git filters is blocked as
+incomplete because those filters may provide content that is not present in
+the cloned objects. Git clone authentication, credential helpers, remote
+helpers, and network transport still run as the user through the requested
+Git/GitHub CLI behavior; LinuxSecMonitor does not sandbox that transport.
+The review requires the exact `RUN`
+acknowledgment after **CONTINUE**. APT scans every transaction archive and
+requires exact `INSTALL` after **CONTINUE**. Confirmed malware, a scanner
+failure, or incomplete coverage blocks Continue. **STOP & DELETE** removes a
+Git destination only when its operation identity is still verified. The APT
+hook currently refuses archive deletion because it cannot prove that removing
+the cached archive is safe while running as `_apt`; it stops the transaction
+and leaves APT's cache unchanged.
+
+To enable weekly signature updates immediately (the installer already enables
+the timer):
+
+```bash
+sudo systemctl enable --now linuxsecmonitor-signatures.timer
+```
+
+The cache uses a fixed seven-day TTL and does not expose a parallel scan-job
+setting. There are no cache-TTL or parallelism tuning commands.
+
 Kali Linux is LinuxSecMonitor's primary supported target; Debian and Ubuntu are secondary compatibility targets. LinuxSecMonitor collects Linux host details, inventories Debian-family packages, and compares package versions only with vulnerability data validated for the detected distribution. Host scans and assessment are read-only. Separate opt-in modes can scan a downloaded `.deb` without installing it, inventory and statically review a repository, or request an explicitly confirmed local-package installation after scanning. It does not claim complete vulnerability coverage or package safety.
 
 ## Key features
@@ -124,7 +270,9 @@ but repository malware assessment and static repository review report
 `unavailable` there. Kali Linux is the primary implementation target; its
 disposable-guest APT behavior was verified in an isolated Docker guest on
 2026-11-09 (see [Disposable guest validation](#disposable-guest-validation)).
-LinuxSecMonitor does not install ClamAV or download/update signatures.
+The development virtual-environment install does not install ClamAV. The
+protected `./install.sh` path requires an existing `clamscan` and `freshclam`
+and enables the LinuxSecMonitor signature-update timer.
 
 The WSL instructions apply when WSL is running a supported Debian, Ubuntu, or Kali Linux distribution; WSL itself is not a separate package-inventory target.
 
@@ -942,41 +1090,21 @@ no persistent LinuxSecMonitor hook entry created by that test procedure.
 
 ### APT hook lifecycle
 
-After installing LinuxSecMonitor into a system Python environment and checking
-`linuxsecmonitor --doctor`, inspect the integration state:
+The supported installation path is `./install.sh`; it creates the protected
+runtime and registers the APT hook after validating a dynamically discovered
+wheel. Do not point the privileged hook at a development checkout or a
+user-writable virtual environment. Check the active installation with:
 
 ```bash
 linuxsecmonitor --apt-integration status
 ```
 
-The following commands change persistent system configuration and require
-root. `install` creates only `/etc/apt/apt.conf.d/00linuxsecmonitor` and a
-receipt at `/var/lib/linuxsecmonitor/apt-integration.json`. It refuses to
-overwrite an existing hook or receipt. Review the exact paths and retain a
-system backup before running it. The interpreter and imported hook modules
-must be root-owned and not writable by group or other users; a checkout or
-virtual environment in a user's home directory is rejected. The candidate
-configuration is checked with APT's own `apt-config` parser before activation.
-To create a root-owned runtime, build a wheel as an ordinary user, then install
-that wheel into an isolated system-owned virtual environment (ensure the
-distribution's `python3-venv` prerequisite is available):
+The installer owns hook registration and removal. These lifecycle commands
+inspect or change only the LinuxSecMonitor hook and require administrator
+authorization for changes:
 
 ```bash
-python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir ./wheelhouse .
-sudo python3 -m venv /opt/linuxsecmonitor
-sudo /opt/linuxsecmonitor/bin/pip install --no-deps ./wheelhouse/linuxsecmonitor-0.1.0-py3-none-any.whl
-sudo /opt/linuxsecmonitor/bin/linuxsecmonitor --doctor
-sudo /opt/linuxsecmonitor/bin/linuxsecmonitor --apt-integration install
-```
-
-These commands create persistent files under `/opt`, `/etc/apt`, and
-`/var/lib`; review them before running. The prebuilt wheel should be verified
-and stored where only administrators can replace it before the privileged pip
-install. A virtual environment used for ordinary development should not be
-used as the privileged hook runtime:
-
-```bash
-sudo /opt/linuxsecmonitor/bin/linuxsecmonitor --apt-integration status
+linuxsecmonitor --apt-integration status
 sudo /opt/linuxsecmonitor/bin/linuxsecmonitor --apt-integration disable
 sudo /opt/linuxsecmonitor/bin/linuxsecmonitor --apt-integration enable
 sudo /opt/linuxsecmonitor/bin/linuxsecmonitor --apt-integration uninstall

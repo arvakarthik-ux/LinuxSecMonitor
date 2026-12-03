@@ -94,11 +94,32 @@ def test_doctor_cli_emits_json_and_returns_status(monkeypatch):
     assert report["apt_pre_install_hook_count"] == 2
 
 
+def test_doctor_text_reports_apt_hook_registration_order_and_protocol():
+    rendered = main._render_diagnostics_text({
+        "apt_hook_registration": {
+            "status": "conflict", "effective_order": "not_first",
+            "protocol_version": 3,
+        },
+    })
+    assert "LinuxSecMonitor APT hook registration: conflict" in rendered
+    assert "Effective APT hook order: not_first" in rendered
+    assert "APT hook protocol version: 3" in rendered
+
+
 def test_doctor_cli_returns_one_for_incomplete_prerequisites(monkeypatch):
     monkeypatch.setattr(main, "collect_diagnostics", lambda: {
         "status": "supported_host", "python_supported": True,
         "package_inventory_ready": True,
         "deb_scan_prerequisites_available": False,
+    })
+    assert main.main(["--doctor"], stdout=StringIO()) == 1
+
+
+def test_doctor_returns_one_for_corrupt_allowlist_even_when_scanner_tools_exist(monkeypatch):
+    monkeypatch.setattr(main, "collect_diagnostics", lambda: {
+        "status": "supported_host", "python_supported": True,
+        "package_inventory_ready": True, "deb_scan_prerequisites_available": True,
+        "allowlist": {"status": "error"},
     })
     assert main.main(["--doctor"], stdout=StringIO()) == 1
 

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import re
 import select
+import shlex
 import stat
 import sys
 import unicodedata
@@ -13,6 +16,9 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Callable, TextIO
 
 from scanner.malware_scanner import MAX_PACKAGE_BYTES, MalwareAssessment, scan_deb
+from scanner.policy import DEFAULT_POLICY_PATH, PolicyError, load_policy
+from scanner.content_cache import ContentScanCache, DEFAULT_CACHE_DIR, ContentCacheError
+from scanner.signature_info import signature_info
 from scanner.package_scanner import Package
 from scanner.system_info import collect_system_info
 from scanner.vulnerability_assessment import assess_packages
@@ -302,6 +308,28 @@ def _identity_at_path(path: Path) -> _FileIdentity:
     return _FileIdentity.from_stat(result)
 
 
+def _sha256_verified(path: Path, expected: _FileIdentity) -> str:
+    """Hash a validated archive through a no-follow descriptor and recheck it."""
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+    )
+    digest = hashlib.sha256()
+    with os.fdopen(descriptor, "rb") as handle:
+        before = _FileIdentity.from_stat(os.fstat(handle.fileno()))
+        if before != expected or before.size > MAX_PACKAGE_BYTES:
+            raise OSError("APT archive identity changed before hashing")
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = _FileIdentity.from_stat(os.fstat(handle.fileno()))
+    if after != expected or _identity_at_path(path) != expected:
+        raise OSError("APT archive changed while hashing")
+    return "sha256:" + digest.hexdigest()
+
+
 def _terminal_safe(value: object) -> str:
     """Escape terminal controls in package metadata and scanner messages."""
     text = str(value)
@@ -315,6 +343,9 @@ def _terminal_safe(value: object) -> str:
 
 
 def _render_assessment(package_path: str, result: dict[str, object]) -> str:
+    from scanner.signature_info import freshness_warning, signature_info
+
+    signatures = signature_info()
     lines = [f"Archive: {_terminal_safe(package_path)}"]
     package = result.get("package")
     if isinstance(package, dict):
@@ -325,15 +356,35 @@ def _render_assessment(package_path: str, result: dict[str, object]) -> str:
         f"Status: {_terminal_safe(result.get('status', 'error'))}",
         f"Scanner: {_terminal_safe(result.get('scanner', 'unknown'))}",
         f"Coverage complete: {'yes' if result.get('coverage_complete') is True else 'no'}",
+        f"Signature version: {_terminal_safe(signatures.get('signature_version', 'unavailable'))}",
+        f"Signature date: {_terminal_safe(signatures.get('signature_date') or 'unavailable')}",
+        f"Engine version: {_terminal_safe(signatures.get('engine_version', 'unavailable'))}",
     ))
+    if result.get("allowlisted") is True:
+        digest = result.get("content_hash")
+        short_digest = digest[7:19] if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else "unknown"
+        lines.append(f"✓ Previously reviewed (hash: {short_digest}...)")
+    if result.get("allowlist_unavailable") is True:
+        lines.append("Allowlist unavailable; heuristic findings were not suppressed.")
+    warning = freshness_warning(signatures)
+    if warning:
+        lines.append(_terminal_safe(warning))
     detections = result.get("detections", [])
     if isinstance(detections, list):
         for finding in detections:
             if isinstance(finding, dict):
                 lines.append(
-                    f"Detection: {_terminal_safe(finding.get('name', 'unknown'))} "
+                    f"CONFIRMED MALWARE: {_terminal_safe(finding.get('name', 'unknown'))} "
                     f"at {_terminal_safe(finding.get('path', 'unknown'))}"
                 )
+                lines.extend((
+                    f"  Affected file: {_terminal_safe(finding.get('path', 'unknown'))}",
+                    "  What is it? A ClamAV signature match for a known malware pattern.",
+                    "  What can it do? The scanner does not establish this sample's behavior.",
+                    "  How is it harmful? Unknown from the available detection information.",
+                    "  Severity: Critical.",
+                    "  Recommended action: Do not install this package.",
+                ))
     error = result.get("error")
     if error:
         lines.append(f"Error: {_terminal_safe(error)}")
@@ -482,12 +533,117 @@ def _render_vulnerability_assessment(result: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _render_transaction_review(
+    results: list[tuple[str, dict[str, object], bool]],
+    vulnerability: dict[str, object] | None = None,
+) -> str:
+    """Build the complete APT review shown inside the shared terminal menu."""
+    from scanner.signature_info import freshness_warning, signature_info
+
+    scanned = sum(
+        1 for _, result, unchanged in results
+        if unchanged is True
+        and result.get("coverage_complete") is True
+        and result.get("status") in {"detected", "no_detection"}
+    )
+    skipped = len(results) - scanned
+    detections = sum(1 for _, result, _ in results if result.get("status") == "detected")
+    signature_state = signature_info()
+    lines = [
+        "LinuxSecMonitor security review",
+        "Operation: APT install",
+        f"Packages discovered: {len(results)}",
+        f"Packages scanned: {scanned}",
+        f"Packages skipped or incomplete: {skipped}",
+        f"Malware detections: {detections}",
+        f"Scan coverage: {'complete' if skipped == 0 else 'incomplete'}",
+        f"Signature version: {signature_state.get('signature_version') or 'unavailable'}",
+        f"Signature date: {signature_state.get('signature_date') or 'unavailable'}",
+        f"Engine version: {signature_state.get('engine_version') or 'unavailable'}",
+    ]
+    warning = freshness_warning(signature_state)
+    if warning:
+        lines.append(warning)
+    if vulnerability is not None:
+        status = vulnerability.get("assessment_status")
+        if detections and skipped:
+            assessment = "BLOCKED — malware detected and scan coverage is incomplete"
+        elif detections:
+            assessment = "MALWARE DETECTED — do not install"
+        elif skipped:
+            assessment = "INCOMPLETE — no safety conclusion"
+        elif status in {"error", "requires_review"}:
+            assessment = "INCOMPLETE — vulnerability assessment requires review"
+        elif status in {"vulnerable", "mixed"}:
+            assessment = "REVIEW REQUIRED — vulnerability findings are present"
+        elif status == "unsupported":
+            assessment = "LIMITED — vulnerability assessment is unsupported"
+        elif all(
+            result.get("status") == "no_detection"
+            and not result.get("maintainer_script_findings", [])
+            for _, result, _ in results
+        ):
+            assessment = "SAFE — no known malware detection; this is not a guarantee"
+        else:
+            assessment = "REVIEW REQUIRED — security findings are present"
+        lines.append(f"Overall security assessment: {assessment}")
+    lines.extend(_render_assessment(path, result) for path, result, _ in results)
+    if vulnerability is not None:
+        lines.append(_render_vulnerability_assessment(vulnerability))
+    return "\n".join(lines)
+
+
+def _render_delete_commands(
+    results: list[tuple[str, dict[str, object], bool]],
+) -> str:
+    """Show commands for removing only archives scanned without identity changes."""
+    paths = [
+        f"/var/cache/apt/archives/{Path(path).name}"
+        for path, result, unchanged in results
+        if unchanged is True
+        and result.get("coverage_complete") is True
+        and result.get("status") in {"detected", "no_detection"}
+    ]
+    if not paths:
+        return ""
+    commands = " \\\n  ".join(shlex.quote(path) for path in paths)
+    return (
+        "To remove the successfully scanned packages from the APT cache, run:\n\n"
+        f"  sudo rm -f -- {commands}\n\n"
+    )
+
+
+def _render_allowlist_commands(hashes: list[str]) -> str:
+    """Return administrator commands; the APT hook never elevates or writes."""
+    from scanner.allowlist import AllowlistError, remember_command
+    valid = sorted({value for value in hashes if re.fullmatch(r"sha256:[0-9a-f]{64}", value)})
+    if not valid:
+        return ""
+    commands = []
+    for digest in valid:
+        try:
+            commands.append("  " + remember_command(digest))
+        except AllowlistError:
+            continue
+    if not commands:
+        return ""
+    command_text = "\n".join(commands)
+    return (
+        "To remember this review, run one of these commands separately; each will request root authorization:\n"
+        f"{command_text}\n"
+    )
+
+
 def _validated_assessment_dict(assessment: object) -> dict[str, object]:
     """Reject malformed scanner results before they can affect APT's decision."""
     serializer = getattr(assessment, "to_dict", None)
     if not callable(serializer):
         raise ValueError("scanner returned an assessment without a serializer")
-    result = serializer()
+    return _validated_assessment_result(serializer())
+
+
+def _validated_assessment_result(result: object) -> dict[str, object]:
+    """Validate a serialized scanner result, including a cache entry."""
     if not isinstance(result, dict):
         raise ValueError("scanner returned an assessment that is not an object")
 
@@ -595,6 +751,39 @@ def _scan_with_trusted_path(
             os.environ["PATH"] = original_path
 
 
+def _show_blocked_menu(
+    terminal: TextIO | BinaryIO | None | _AutoApprovalTerminal,
+    *,
+    report: str,
+    reason: str,
+    results: list[tuple[str, dict[str, object], bool]] | None = None,
+) -> None:
+    """Show the shared disabled-Continue review when a real TTY is present."""
+    owns_terminal = False
+    if terminal is _AUTO_APPROVAL_TERMINAL:
+        try:
+            terminal = open("/dev/tty", "r+b", buffering=0)
+            owns_terminal = True
+        except OSError:
+            return
+    if terminal is None or terminal is _NO_APPROVAL_TERMINAL:
+        return
+    try:
+        from scanner.review import interactive_review
+        if results is not None:
+            report = f"{report}\n\n{_render_delete_commands(results)}"
+        interactive_review(
+            operation="APT install", target="APT transaction", report=report,
+            continue_enabled=False, blocked_reason=reason, terminal=terminal,
+        )
+    finally:
+        if owns_terminal and hasattr(terminal, "close"):
+            try:
+                terminal.close()
+            except OSError:
+                pass
+
+
 def _prompt_for_detection(terminal: TextIO | BinaryIO | None = None) -> bool:
     """Require exact interactive approval before APT may continue."""
     is_binary = False
@@ -644,6 +833,8 @@ def run_apt_preinstall_hook(
     terminal: TextIO | BinaryIO | None | _AutoApprovalTerminal = _AUTO_APPROVAL_TERMINAL,
     scanner: Callable[[Path], MalwareAssessment] = scan_deb,
     output: TextIO | None = None,
+    policy_path: str | Path = DEFAULT_POLICY_PATH,
+    cache_dir: str | Path = DEFAULT_CACHE_DIR,
 ) -> int:
     """Scan every archive in one APT v3 transaction and fail closed on gaps."""
     output_stream = output or sys.stderr
@@ -750,7 +941,32 @@ def run_apt_preinstall_hook(
                 for action, path, identity, error in pending
             ]
 
+    from scanner.allowlist import AllowlistError, load_hashes
+    try:
+        allowlisted_hashes = load_hashes()
+        allowlist_unavailable = False
+    except AllowlistError:
+        # A broken exception store never suppresses review findings.
+        allowlisted_hashes = frozenset()
+        allowlist_unavailable = True
+
+    cache: ContentScanCache | None = None
+    cache_hits = 0
+    cache_misses = 0
+    try:
+        cache = ContentScanCache(cache_dir)
+    except (ContentCacheError, OSError, ValueError):
+        print("Package scan cache is unavailable; scanning without cache.", file=output_stream)
+    metadata = signature_info()
+    engine_key = hashlib.sha256(json.dumps({
+        "engine_version": metadata.get("engine_version"),
+        "signature_version": metadata.get("signature_version"),
+        "signature_date": metadata.get("signature_date"),
+        "scanner": "apt-package-scan-v1",
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
     results: list[tuple[str, dict[str, object], bool]] = []
+    transaction_hashes: list[str] = []
     for action, resolved, identity, validation_error in pending:
         raw_path = action.archive_path
         assert raw_path is not None
@@ -765,9 +981,23 @@ def run_apt_preinstall_hook(
         try:
             if _identity_at_path(resolved) != identity:
                 raise OSError("APT archive changed after path validation")
-            assessment = _scan_with_trusted_path(scanner, resolved)
+            archive_digest = _sha256_verified(resolved, identity)
+            archive_hash = archive_digest.removeprefix("sha256:")
+            cached_result = cache.get(archive_hash, engine_key) if cache is not None else None
+            result = None
+            cache_was_hit = False
+            if cached_result is not None:
+                try:
+                    result = _validated_assessment_result(cached_result)
+                    cache_hits += 1
+                    cache_was_hit = True
+                except (TypeError, ValueError):
+                    result = None
+            if result is None:
+                cache_misses += 1
+                assessment = _scan_with_trusted_path(scanner, resolved)
+                result = _validated_assessment_dict(assessment)
             unchanged = _identity_at_path(resolved) == identity
-            result = _validated_assessment_dict(assessment)
             if result.get("status") in {"detected", "no_detection"}:
                 package = result["package"]
                 assert isinstance(package, dict)
@@ -811,6 +1041,25 @@ def run_apt_preinstall_hook(
                 result["error"] = "APT archive changed while it was being scanned."
                 result["coverage_complete"] = False
                 result["status"] = "error"
+            elif result.get("coverage_complete") is True and result.get("status") in {"detected", "no_detection"}:
+                transaction_hashes.append(archive_digest)
+                if cache is not None and not cache_was_hit:
+                    try:
+                        cache.set(archive_hash, engine_key, result)
+                    except ContentCacheError:
+                        print("Package scan cache write failed; the completed scan remains valid.", file=output_stream)
+                result["content_hash"] = archive_digest
+                if allowlist_unavailable:
+                    result["allowlist_unavailable"] = True
+                elif (
+                    result.get("status") == "no_detection"
+                    and archive_digest in allowlisted_hashes
+                    and isinstance(result.get("maintainer_script_findings"), list)
+                    and result["maintainer_script_findings"]
+                ):
+                    result["suppressed_maintainer_script_findings"] = result["maintainer_script_findings"]
+                    result["maintainer_script_findings"] = []
+                    result["allowlisted"] = True
             results.append((raw_path, result, unchanged))
         except (OSError, RuntimeError, KeyError, PermissionError, ValueError) as exc:
             results.append((raw_path, {
@@ -830,27 +1079,55 @@ def run_apt_preinstall_hook(
     for raw_path, result, _ in results:
         print(_render_assessment(raw_path, result), file=output_stream)
 
+    scanned_count = sum(
+        1 for _, result, unchanged in results
+        if unchanged is True
+        and result.get("coverage_complete") is True
+        and result.get("status") in {"detected", "no_detection"}
+    )
+    skipped_count = len(results) - scanned_count
+    malware_count = sum(1 for _, result, _ in results if result.get("status") == "detected")
+    print(
+        f"APT scan summary: archives={len(results)}, scanned={scanned_count}, "
+        f"incomplete_or_skipped={skipped_count}, malware_detections={malware_count}, "
+        f"cache_hits={cache_hits}, cache_misses={cache_misses}.",
+        file=output_stream,
+    )
+
     if any(
         not unchanged
         or result.get("status") not in {"detected", "no_detection"}
         or result.get("coverage_complete") is not True
         for _, result, unchanged in results
     ):
+        _show_blocked_menu(
+            terminal, report=_render_transaction_review(results),
+            reason="one or more package scans are incomplete or failed",
+            results=results,
+        )
         print(
             "APT transaction blocked: at least one archive had incomplete coverage, "
             "an error, or an unavailable scanner.",
             file=output_stream,
         )
+        print(json.dumps({"status": "error", "error": "APT scan incomplete or failed"}), file=output_stream)
         return 1
 
     vulnerability = _assess_transaction_vulnerabilities(results)
     print(_render_vulnerability_assessment(vulnerability), file=output_stream)
     vulnerability_status = vulnerability.get("assessment_status")
     if vulnerability_status in {"error", "requires_review"}:
+        _show_blocked_menu(
+            terminal,
+            report=_render_transaction_review(results, vulnerability),
+            reason="vulnerability assessment is incomplete or requires review",
+            results=results,
+        )
         print(
             "APT transaction blocked: vulnerability assessment failed or requires review.",
             file=output_stream,
         )
+        print(json.dumps({"status": "error", "error": "vulnerability assessment failed or requires review"}), file=output_stream)
         return 1
 
     if vulnerability_status == "unsupported":
@@ -873,7 +1150,28 @@ def run_apt_preinstall_hook(
         and not result.get("maintainer_script_findings", [])
         for _, result, unchanged in results
     )
-    if complete_no_detection:
+    if any(result.get("status") == "detected" for _, result, _ in results):
+        print("Overall assessment: MALWARE DETECTED — do not install.", file=output_stream)
+    elif vulnerability_status in {"vulnerable", "mixed"}:
+        print("Overall assessment: REVIEW REQUIRED — vulnerability findings are present.", file=output_stream)
+    elif vulnerability_status == "unsupported":
+        print("Overall assessment: LIMITED — vulnerability assessment is unsupported for this distribution.", file=output_stream)
+    elif any(result.get("allowlisted") is True for _, result, _ in results):
+        print(
+            "Overall assessment: REVIEWED EXCEPTION — prior heuristic findings were suppressed for an exact hash; "
+            "this is not a safety guarantee.",
+            file=output_stream,
+        )
+    elif complete_no_detection:
+        print(
+            "Overall assessment: SAFE — no known malware detection; this is not a safety guarantee.",
+            file=output_stream,
+        )
+    else:
+        print("Overall assessment: INCOMPLETE — no safety conclusion.", file=output_stream)
+    if complete_no_detection and not any(
+        result.get("allowlisted") is True for _, result, _ in results
+    ):
         print(
             "All transaction archives completed with no known detection. "
             "This does not guarantee that the packages are safe.",
@@ -881,8 +1179,13 @@ def run_apt_preinstall_hook(
         )
     elif any(result.get("status") == "detected" for _, result, _ in results):
         print(
-            "Malware detection found. Approval will allow APT to continue despite the "
-            "reported finding(s).",
+            "Confirmed malware detection found. CONTINUE is disabled; the APT "
+            "transaction is blocked.",
+            file=output_stream,
+        )
+    elif any(result.get("allowlisted") is True for _, result, _ in results):
+        print(
+            "Previously reviewed heuristic findings remain a recorded exception; this does not establish package safety.",
             file=output_stream,
         )
     else:
@@ -890,6 +1193,24 @@ def run_apt_preinstall_hook(
             "Maintainer-script review lead(s) require explicit approval before APT continues.",
             file=output_stream,
         )
+
+    # A signature detection is a hard blocker. No terminal token, cached
+    # approval, or headless hash policy may turn this result into permission
+    # to run package maintainer scripts.
+    if any(result.get("status") == "detected" for _, result, _ in results):
+        _show_blocked_menu(
+            terminal,
+            report=_render_transaction_review(results, vulnerability),
+            reason="confirmed malware detection blocks package installation",
+            results=results,
+        )
+        print(
+            "APT transaction blocked: confirmed malware detection; installation "
+            "scripts will not be allowed to run.",
+            file=output_stream,
+        )
+        print(json.dumps({"status": "error", "error": "confirmed malware detection blocks APT"}), file=output_stream)
+        return 1
 
     # Open the controlling terminal after privilege drop, as _apt user.
     # This ensures the terminal is never held with root privileges.
@@ -908,6 +1229,56 @@ def run_apt_preinstall_hook(
     elif terminal is _AUTO_APPROVAL_TERMINAL or terminal is None:
         terminal = _NO_APPROVAL_TERMINAL
 
+    if terminal is _NO_APPROVAL_TERMINAL:
+        try:
+            policy = load_policy(policy_path)
+        except PolicyError as exc:
+            error = f"Headless policy is invalid; APT transaction blocked ({exc})."
+            print(error, file=output_stream)
+            print(json.dumps({"status": "error", "error": error}), file=output_stream)
+            return 1
+        headless_allowed = bool(transaction_hashes) and len(transaction_hashes) == len(results) and all(
+            policy.approves(
+                content_hash=digest,
+                coverage_complete=True,
+                malware_detected=False,
+                scanner_error=False,
+            )
+            for digest in transaction_hashes
+        )
+        if headless_allowed:
+            print(json.dumps({
+                "status": "approved", "operation": "apt-install",
+                "archive_count": len(transaction_hashes), "policy": "auto_allow_hashes",
+            }), file=output_stream)
+            return 0
+        error = "APT transaction blocked: no controlling terminal and no matching complete clean hash policy."
+        print(error, file=output_stream)
+        print(json.dumps({"status": "error", "error": error}), file=output_stream)
+        return 1
+
+    from scanner.review import interactive_review
+    remember_hashes = [
+        result["content_hash"]
+        for _, result, unchanged in results
+        if unchanged is True
+        and result.get("status") == "no_detection"
+        and result.get("coverage_complete") is True
+        and result.get("maintainer_script_findings")
+        and isinstance(result.get("content_hash"), str)
+    ]
+    menu = interactive_review(
+        operation="APT install",
+        target=f"{len(results)} package archive(s)",
+        report=_render_transaction_review(results, vulnerability),
+        continue_enabled=True,
+        terminal=terminal,
+        remember_hashes=remember_hashes,
+    )
+    if menu.action != "continue":
+        print(f"APT transaction blocked: review stopped ({menu.reason or menu.action}).", file=output_stream)
+        return 1
+
     approved = _prompt_for_detection(terminal)
     if owns_terminal and hasattr(terminal, "close"):
         try:
@@ -918,4 +1289,6 @@ def run_apt_preinstall_hook(
         print("APT transaction blocked: explicit terminal approval was not received.", file=output_stream)
         return 1
     print("Explicit INSTALL approval received; APT may continue.", file=output_stream)
+    if menu.remember:
+        print(_render_allowlist_commands(remember_hashes), file=output_stream)
     return 0

@@ -105,6 +105,8 @@ def _run_with_pty(argv, *, env: dict[str, str], cwd, answer: bytes | None,
     output = bytearray()
     deadline = time.monotonic() + timeout
     answer_sent = False
+    menu_sent = False
+    delete_answer_sent = False
     child_status = None
     scan_gate_observed = False
     scan_gate_error = None
@@ -120,10 +122,26 @@ def _run_with_pty(argv, *, env: dict[str, str], cwd, answer: bytes | None,
                         )
                     scan_release.touch()
 
-            if (
-                not answer_sent
-                and b"Type exactly RUN" in output
+            if not menu_sent and (
+                b"2. CONTINUE\n" in output
+                or b"2. CONTINUE (disabled)\n" in output
             ):
+                if b"2. CONTINUE (disabled)\n" in output:
+                    # Select STOP & DELETE, then decline the explicit deletion
+                    # prompt so the test leaves the cloned destination intact.
+                    os.write(master_fd, b"\r")
+                else:
+                    os.write(master_fd, b"\x1b[B\r")
+                menu_sent = True
+
+            if (
+                menu_sent and not delete_answer_sent
+                and b"Confirm deletion by typing DELETE" in output
+            ):
+                os.write(master_fd, b"no\n")
+                delete_answer_sent = True
+
+            if not answer_sent and b"Type exactly RUN" in output:
                 os.write(master_fd, answer if answer is not None else b"\x04")
                 answer_sent = True
 
@@ -725,7 +743,7 @@ class TestInstalledPostCloneReview:
             [route.shim, "clone", str(origin), "clone-target"],
             env=route.env,
             cwd=cwd,
-            answer=None,
+            answer=b"\nn\n",
         )
 
         combined = proc.stdout + proc.stderr
@@ -754,7 +772,7 @@ class TestInstalledPostCloneReview:
         combined = proc.stdout + proc.stderr
         assert proc.returncode != 0, combined
         assert "snapshot review accepted" not in combined
-        assert "Clone remains on disk, unaccepted" in combined
+        assert "no controlling terminal and no matching complete clean hash policy" in combined
         assert (destination / ".git").is_dir()
         assert any(event["event"] == "scan" for event in self._git_events(route))
 
@@ -769,11 +787,10 @@ class TestInstalledPostCloneReview:
         route = self._installed_route(venv, tmp_path)
         destination = cwd / "bare-target"
 
-        proc = _run_with_pty(
+        proc = _run(
             [route.shim, "clone", clone_flag, str(origin), "bare-target"],
             env=route.env,
             cwd=cwd,
-            answer=None,
         )
 
         combined = proc.stdout + proc.stderr
@@ -781,9 +798,7 @@ class TestInstalledPostCloneReview:
         assert "no reviewable worktree" in combined
         assert "snapshot review accepted" not in combined
         assert "Type exactly RUN" not in combined
-        assert destination.is_dir()
-        assert not (destination / ".git").exists()
-        assert (destination / "HEAD").is_file()
+        assert not destination.exists()
         assert not self._git_events(route)
 
     def test_clone_acknowledgment_does_not_authorize_later_tier_one_command(

@@ -38,6 +38,16 @@ class TestTier1Commands:
         tier, reason = self.classifier.classify("git", ["git", "clone", "https://example.com/repo.git"])
         assert tier == Tier.TIER_1_DANGEROUS
 
+    def test_git_clone_with_global_config_is_tier1(self):
+        tier, _ = self.classifier.classify(
+            "git", ["git", "-c", "credential.helper=", "clone", "https://example.com/repo.git"],
+        )
+        assert tier == Tier.TIER_1_DANGEROUS
+
+    def test_gh_repo_clone_is_tier1(self):
+        tier, _ = self.classifier.classify("gh", ["gh", "repo", "clone", "owner/repo"])
+        assert tier == Tier.TIER_1_DANGEROUS
+
     def test_npm_install_tier1(self):
         tier, reason = self.classifier.classify("npm", ["npm", "install"])
         assert tier == Tier.TIER_1_DANGEROUS

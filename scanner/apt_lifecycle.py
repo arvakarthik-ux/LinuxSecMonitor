@@ -261,7 +261,10 @@ def install_apt_hook(
     ).encode("utf-8") + b"\n"
     state_written = False
     try:
-        writer(state_path, state, 0o600)
+        # The state contains only the hook digest/name and protected runtime
+        # path. Keep it root-owned and non-writable to ordinary users while
+        # making read-only status diagnostics available without sudo.
+        writer(state_path, state, 0o644)
         state_written = True
         writer(hook, content, 0o644)
         if effective_order_check is not None:

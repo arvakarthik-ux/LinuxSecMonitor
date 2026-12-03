@@ -199,10 +199,18 @@ class CommandClassifier:
 
     def _match_patterns(self, command_name: str, argv: Sequence[str]) -> Tier:
         """Match command against tier patterns."""
+        if command_name == "gh" and len(argv) >= 3 and tuple(part.lower() for part in argv[1:3]) == ("repo", "clone"):
+            return Tier.TIER_1_DANGEROUS
         if len(argv) < 2:
             return self._default_tier(command_name)
 
-        subcommand = argv[1].lower()
+        subcommand_index = 1
+        if command_name == "git":
+            from .git_clone import git_subcommand_index
+            subcommand_index = git_subcommand_index(argv) or 1
+        if subcommand_index >= len(argv):
+            return self._default_tier(command_name)
+        subcommand = argv[subcommand_index].lower()
 
         for pattern in TIER_1_PATTERNS:
             if pattern.command == command_name:

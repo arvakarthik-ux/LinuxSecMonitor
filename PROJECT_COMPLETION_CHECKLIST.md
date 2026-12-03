@@ -472,3 +472,24 @@ blocked checks.
   no feature is VERIFIED IN A DISPOSABLE KALI ENVIRONMENT or VERIFIED END TO
   END. Kali vulnerability matching is UNSUPPORTED. Real Kali APT/lifecycle
   verification is BLOCKED by the missing guest and acceleration resources.
+
+## Master prompt continuation (2026-12-03)
+
+| Requirement | Status | Evidence / remaining work |
+|---|---|---|
+| Repository audit and preservation | COMPLETE | Audited project instructions, current worktree, docs, Unlazy scope, implementation and tests. Existing modifications/untracked files were preserved; no commit/push. |
+| Allowlist integration | COMPLETE (local tests) | Exact SHA-256 matching in APT and Git; only eligible heuristic findings suppressed; malware, vulnerability findings, errors and incomplete scans remain visible/blocking. Corrupt or unsafe storage suppresses nothing. Root authorization and audit logging remain separate. |
+| APT integration and blocked-cache UX | PARTIAL | Hook/lifecycle/menu tests pass; blocked screen prints exact quoted `sudo rm -f --` commands for identity-verified archives. No sudo deletion in hook. Real APT transaction remains unverified without guest. |
+| Git/GitHub CLI workflows | PARTIAL | Offline clone/interception tests pass; no-checkout and filter-disabled materialization remain enforced. External transport helpers run as the user. Real installed Git/gh flows remain unverified. |
+| Shared review UI | COMPLETE (local tests) | Two primary options, arrow navigation, fail-closed Continue, bounded optional Remember prompt, findings/coverage/freshness details. |
+| Scanner/cache/signature | PARTIAL | Offline suite passes; freshness warning now matches seven-day scanner cutoff. Cache keys include content and engine identity. A 100 MiB cold scan took 35.640s and was incomplete due stale ClamAV DB; cold target missed, warm/repository/concurrency timings unavailable. |
+| Doctor diagnostics | COMPLETE (local tests) | Reports APT order/protocol, allowlist, cache, signatures, wrapper integration and protected systemd timer state; corrupt allowlist/unsafe unit state fails diagnostics. Installed-host results unavailable. |
+| Installer/uninstaller | PARTIAL | Wheel/deployment/lifecycle and rollback unit tests pass; shell syntax and pip checks pass. No privileged installation was performed on this host. |
+| Live disposable VM sequence | BLOCKED BY ENVIRONMENT | No clean Debian/Kali guest image or `/dev/kvm`; no install, `apt install`, systemd activation, or uninstall live test was run. |
+| Performance benchmarks | PARTIAL | Actual 100 MiB cold scan measured at 35.640s and incomplete; target <30s missed. No eligible warm hit or other requested measurements. |
+| Documentation | COMPLETE (local review) | README, threat model, progress and this checklist record actual limits/results, including clean scan ≠ safe, Git transport, APT deletion and stale signatures. |
+| Automated tests | COMPLETE (offline) | Focused: 270 passed, 1 skipped. Full offline: 1,203 passed, 11 skipped, 0 failed in 219.77s. Live/privileged tests skipped. |
+| Security audit | PARTIAL | Manual source review and regressions only; no obvious prohibited shell/eval/pickle/yaml patterns found. Strix exploit validation blocked because model credentials are unavailable. |
+
+This repository is **not production-ready or end-to-end verified** until live
+guest integration and the remaining performance measurements are completed.

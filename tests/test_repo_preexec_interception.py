@@ -63,9 +63,13 @@ def _run_with_pty(
     output = bytearray()
     deadline = time.monotonic() + TIMEOUT
     answer_sent = False
+    menu_sent = False
     child_status = None
     try:
         while True:
+            if not menu_sent and b"2. CONTINUE" in output:
+                os.write(master_fd, b"\x1b[B\r")
+                menu_sent = True
             if not answer_sent and b"Type exactly RUN" in output:
                 try:
                     if before_approval is not None:

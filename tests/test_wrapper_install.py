@@ -281,13 +281,13 @@ class TestWrapperInstaller:
         # Before install
         status = installer.status("bash")
         assert status["installed_wrappers"] == []
-        assert status["missing_wrappers"] == ["git", "npm", "python"]
+        assert status["missing_wrappers"] == ["git", "npm", "python", "gh"]
         assert status["rc_configured"] is False
 
         # After install
         installer.install("bash", dry_run=False)
         status = installer.status("bash")
-        assert set(status["installed_wrappers"]) == {"git", "npm", "python"}
+        assert set(status["installed_wrappers"]) == {"git", "npm", "python", "gh"}
         assert status["missing_wrappers"] == []
         assert status["rc_configured"] is True
 
@@ -671,6 +671,7 @@ class TestInstallConflictsAndLifecycle:
         assert self.temp_wrapper_dir.exists()
 
     def test_uninstall_retains_unverified_shim_and_dangling_link(self, monkeypatch):
+        self._mock_home(monkeypatch)
         self.temp_wrapper_dir.mkdir(parents=True)
         foreign_shim = self.temp_wrapper_dir / "lsmonitor-git"
         foreign_shim.write_text(
@@ -775,10 +776,10 @@ class TestStatusReporting:
         assert report["wrapper_dir"] == str(self.temp_wrapper_dir)
         assert report["wrapper_dir_exists"] is False
         assert report["shim_status"] == "missing"
-        assert report["missing_wrappers"] == ["git", "npm"]
+        assert report["missing_wrappers"] == ["git", "npm", "gh"]
         assert report["installed_wrappers"] == []
-        assert report["total_commands"] == 2
-        assert len(report["wrappers"]) == 2
+        assert report["total_commands"] == 3
+        assert len(report["wrappers"]) == 3
         entry = report["wrappers"][0]
         assert entry["command"] == "git"
         assert entry["shim_path"] == str(self.temp_wrapper_dir / "lsmonitor-git")
@@ -804,7 +805,7 @@ class TestStatusReporting:
         json.dumps(report)
         assert report["wrapper_dir_exists"] is True
         assert report["shim_status"] == "installed"
-        assert report["installed_wrappers"] == ["git", "npm"]
+        assert report["installed_wrappers"] == ["git", "npm", "gh"]
         assert report["missing_wrappers"] == []
         assert report["rc_configured"] is True
         assert report["recovery"] is None
@@ -842,7 +843,7 @@ class TestStatusReporting:
 
         assert report["shim_status"] == "partial"
         states = {e["command"]: e["shim_state"] for e in report["wrappers"]}
-        assert states == {"git": "installed", "npm": "missing"}
+        assert states == {"git": "installed", "npm": "missing", "gh": "installed"}
 
 
 class TestGeneratedShimFailClosed:

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import hashlib
+import json
 from pathlib import Path
 
 from scanner.diagnostics import collect_diagnostics
+from scanner.apt_lifecycle import HOOK_NAME, STATE_NAME, hook_contents
 
 
 def _commands(tmp_path):
@@ -134,3 +137,110 @@ def test_diagnostics_report_tool_timeout_without_failing(tmp_path):
     assert report["commands"]["clamscan"]["check"] == "timeout"
     assert report["apt_pre_install_hook_count"] is None
     assert any("hook counts are unavailable" in item for item in report["limitations"])
+
+
+def test_doctor_verifies_apt_receipt_order_and_protocol_v3(tmp_path):
+    release = tmp_path / "os-release"
+    release.write_text("ID=debian\n")
+    commands = _commands(tmp_path)
+    conf_dir = tmp_path / "apt.conf.d"
+    state_dir = tmp_path / "state"
+    conf_dir.mkdir()
+    state_dir.mkdir()
+    runtime = "/opt/linuxsecmonitor/current/venv/bin/python"
+    content = hook_contents(runtime)
+    (conf_dir / HOOK_NAME).write_bytes(content)
+    (state_dir / STATE_NAME).write_text(json.dumps({
+        "format": 1,
+        "hook_sha256": hashlib.sha256(content).hexdigest(),
+        "hook_name": HOOK_NAME,
+        "python": runtime,
+    }))
+
+    def run_with_hook(preceding: str = ""):
+        def runner(command, **kwargs):
+            if command[0] == commands["apt-config"][0]:
+                return subprocess.CompletedProcess(command, 0, stdout=(
+                    f'{preceding}DPkg::Pre-Install-Pkgs:: "{runtime} -m main --apt-preinstall-hook";\n'
+                    f'DPkg::Tools::Options::{runtime}::Version "3";\n'
+                ), stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout="tool 1.0\n", stderr="")
+        return collect_diagnostics(
+            runner=runner,
+            system_name="Linux",
+            os_release_path=release,
+            python_version=(3, 12),
+            command_paths=commands,
+            apt_conf_dir=conf_dir,
+            apt_state_dir=state_dir,
+        )
+
+    valid = run_with_hook()
+    assert valid["apt_hook_registration"]["status"] == "enabled"
+    assert valid["apt_hook_registration"]["effective_order"] == "first"
+    assert valid["apt_hook_registration"]["protocol_version"] == 3
+
+    invalid = run_with_hook(
+        'DPkg::Pre-Install-Pkgs:: "/usr/bin/other-hook";\n',
+    )
+    assert invalid["apt_hook_registration"]["status"] == "conflict"
+    assert invalid["apt_hook_registration"]["effective_order"] == "not_first"
+
+
+def test_doctor_reports_allowlist_missing_corrupt_and_healthy_states(tmp_path, monkeypatch):
+    release = tmp_path / "os-release"
+    release.write_text("ID=debian\n")
+    allowlist = tmp_path / "allowlist.json"
+
+    missing = collect_diagnostics(
+        system_name="Linux", os_release_path=release, command_paths={},
+        allowlist_path=allowlist,
+    )
+    assert missing["allowlist"] == {"status": "not_configured", "entry_count": 0}
+
+    allowlist.write_text("{}")
+    corrupt = collect_diagnostics(
+        system_name="Linux", os_release_path=release, command_paths={},
+        allowlist_path=allowlist,
+    )
+    assert corrupt["allowlist"]["status"] == "error"
+
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda _path: frozenset({"sha256:" + "a" * 64}),
+    )
+    healthy = collect_diagnostics(
+        system_name="Linux", os_release_path=release, command_paths={},
+        allowlist_path=allowlist,
+    )
+    assert healthy["allowlist"] == {"status": "healthy", "entry_count": 1}
+
+
+def test_doctor_reports_user_wrappers_and_systemd_timer(tmp_path, monkeypatch):
+    release = tmp_path / "os-release"
+    release.write_text("ID=debian\n")
+    unit_dir = tmp_path / "systemd"
+    unit_dir.mkdir()
+    (unit_dir / "linuxsecmonitor-signatures.service").write_text("[Unit]\n")
+    (unit_dir / "linuxsecmonitor-signatures.timer").write_text("[Timer]\n")
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text("#!/bin/sh\n")
+    systemctl.chmod(0o755)
+    commands = {"systemctl": (str(systemctl), ["--version"])}
+
+    def runner(command, **kwargs):
+        if command[1] == "--version":
+            return subprocess.CompletedProcess(command, 0, stdout="systemd 255\n", stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="loaded\nactive\nenabled\n", stderr="")
+
+    monkeypatch.setattr("scanner.diagnostics._wrapper_integration_status", lambda: {
+        "status": "healthy", "git_shim": "installed", "gh_shim": "installed",
+        "shell_rc_configured": True, "path_precedence": True,
+    })
+    report = collect_diagnostics(
+        runner=runner, system_name="Linux", os_release_path=release,
+        command_paths=commands, systemd_unit_dir=unit_dir,
+    )
+    assert report["wrapper_integration"]["gh_shim"] == "installed"
+    assert report["signature_timer"]["status"] == "error"
+    assert report["signature_timer"]["timer"]["status"] == "unsafe_ownership_or_permissions"

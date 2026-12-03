@@ -32,7 +32,7 @@ class WrapperConfig:
 
     # Wrapper commands to install
     wrapper_commands: list[str] = field(default_factory=lambda: [
-        "git", "npm", "yarn", "pnpm", "pip", "pip3", "pipx", "poetry",
+        "git", "gh", "npm", "yarn", "pnpm", "pip", "pip3", "pipx", "poetry",
         "cargo", "go", "make", "cmake", "meson", "bazel",
         "docker", "docker-compose", "podman",
         "python", "python3", "node", "deno", "bun",
@@ -91,6 +91,10 @@ class WrapperConfig:
         self.wrapper_dir = os.path.expanduser(self.wrapper_dir)
         self.config_dir = os.path.expanduser(self.config_dir)
         self.cache_dir = os.path.expanduser(self.cache_dir)
+        # gh uses an internal Git subprocess with the hardened child PATH, so
+        # its top-level repo-clone command must have its own shim.
+        if "gh" not in self.wrapper_commands:
+            self.wrapper_commands.append("gh")
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> WrapperConfig:

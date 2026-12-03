@@ -60,6 +60,45 @@ def test_fresh_test_install_route_matches_only_exact_command_and_checkout():
     )
 
 
+def test_wrapper_reads_and_writes_the_shared_content_cache(tmp_path, monkeypatch):
+    digest = "a" * 64
+    report = {
+        "repository_content_hash": digest,
+        "coverage_complete": True,
+        "repository_changed_during_scan": False,
+        "scanner_status": {"inventory": {}, "malware": {}, "security": {}},
+    }
+    state = {"digest": digest, "engine": None, "report": report, "stored": None}
+
+    class FakeContentCache:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_complete_report(self, actual_digest, engine):
+            state["digest"] = actual_digest
+            state["engine"] = engine
+            return state["report"]
+
+        def set_complete_report(self, actual_digest, engine, value):
+            state.update(digest=actual_digest, engine=engine, stored=value)
+
+    monkeypatch.setattr("scanner.content_cache.ContentScanCache", FakeContentCache)
+    monkeypatch.setattr("scanner.signature_info.signature_info", lambda: {"engine_version": "test"})
+    monkeypatch.setattr(
+        CommandWrapper, "_revalidate_cached_hook_coverage",
+        staticmethod(lambda cached, _root, _argv: cached),
+    )
+    wrapper = CommandWrapper("git", ["git", "status"], cwd=tmp_path)
+
+    loaded = wrapper._read_shared_repository_report(tmp_path, digest, ["git", "status"])
+    assert loaded is report
+    assert loaded["repository"] == str(tmp_path)
+    assert state["engine"] and len(state["engine"]) == 64
+
+    wrapper._write_shared_repository_report(digest, report)
+    assert state["stored"] is report
+
+
 def test_fresh_test_install_selects_python_inside_validated_venv(tmp_path, monkeypatch):
     import src.wrapper.core as wrapper_core
 

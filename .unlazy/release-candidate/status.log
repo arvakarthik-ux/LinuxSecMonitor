@@ -1,0 +1,11 @@
+2026-12-03 | RC0 | COMPLETE | Read project instructions, current branch/worktree, progress/threat/readme docs, tests, existing Unlazy records; preserved all pre-existing modifications and untracked files.
+2026-12-03 | RC1 | IMPLEMENTED | Added exact-hash allowlist reads to APT/Git. Only complete, unchanged, no-malware scans can suppress eligible static heuristic findings. Root write/audit remains separate; corruption suppresses nothing.
+2026-12-03 | RC2/RC3/RC4/RC6 | LOCAL VERIFIED | Focused allowlist/APT/review/Git/diagnostics: 270 passed, 1 skipped. Full suite later passed 1,203/11 skipped.
+2026-12-03 | RC5 | PARTIAL | Corrected signature warning threshold to match seven-day ClamAV scan cutoff. 100 MiB cold scan 35.640s and incomplete due stale DB; target missed; remaining benchmark scenarios unavailable.
+2026-12-03 | RC7 | LOCAL VERIFIED | Installer/deployment tests included in passing full suite; shell syntax and pip check passed. No protected host install/uninstall performed.
+2026-12-03 | RC8 | BLOCKED | No clean supported Debian/Kali VM image and no /dev/kvm. Host installation prohibited; unrelated containers not repurposed.
+2026-12-03 | RC9 | PARTIAL | Cold scan measured and documented; no eligible warm cache hit, repository scan, multiple-file, or concurrency timings.
+2026-12-03 | RC10 | COMPLETE (LOCAL DOC REVIEW) | README, threat model, progress and completion checklist record behavior, limitations, measurements and blockers.
+2026-12-03 | RC11 | COMPLETE | Focused 270 passed, 1 skipped; full offline 1,203 passed, 11 skipped, 0 failed in 219.77s. Stale assertion and timing-sensitive PTY test were corrected and rerun.
+2026-12-03 | RC12 | PARTIAL/BLOCKED | Manual source review found no obvious shell/eval/pickle/yaml-load hazards; exploit-validated Strix was unavailable because STRIX_LLM and LLM_API_KEY are unset.
+2026-12-03 | FINAL | NOT PRODUCTION READY | Guest verification and complete performance targets remain unmet. No commit, push, system install, or host uninstall.
