@@ -45,12 +45,7 @@ done
 import sys
 if sys.version_info < (3, 11):
     raise SystemExit("Python 3.11 or newer is required")
-try:
-    import pip, setuptools
-except ImportError as exc:
-    raise SystemExit(f"Python build requirements are unavailable: {exc}")
 PY
-"$python_path" -m pip --version >/dev/null || die 'pip is required.'
 "$python_path" -m venv --help >/dev/null 2>&1 || die 'Python venv support is required.'
 for tool in git /usr/bin/apt-get /usr/bin/dpkg-deb /usr/bin/clamscan /usr/bin/freshclam /usr/bin/systemctl /usr/bin/install /usr/bin/find /usr/bin/stat /usr/bin/sha256sum; do
     if [[ "$tool" == git ]]; then command -v git >/dev/null || die 'Git is required.'
@@ -136,16 +131,13 @@ rollback() {
 }
 trap rollback EXIT
 
-"$python_path" -m scanner.deployment prepare-source "$repo_root" "$build_root/source" >/dev/null || die 'Could not safely stage package build inputs.'
-mkdir -m 700 "$build_root/wheels"
-(cd "$build_root/source" && umask 022 && "$python_path" -m pip wheel --no-deps --no-build-isolation --no-index --wheel-dir "$build_root/wheels" . >/dev/null) || die 'Wheel build failed.'
-shopt -s nullglob
-wheels=("$build_root/wheels"/*.whl)
-(( ${#wheels[@]} == 1 )) || die "Expected exactly one generated wheel; found ${#wheels[@]}."
-wheel=${wheels[0]}
+wheel_info=$(env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV \
+    "$python_path" -m scanner.deployment build-wheel \
+    "$repo_root" "$build_root/wheels" --python "$python_path") \
+    || die 'Isolated wheel build or pinned build dependency validation failed.'
+wheel=$(WHEEL_INFO="$wheel_info" "$python_path" -c 'import json,os; x=json.loads(os.environ["WHEEL_INFO"]); print(x["path"])')
 wheel_file=${wheel##*/}
 [[ "$wheel_file" =~ ^[A-Za-z0-9_.+-]+\.whl$ ]] || die 'Generated wheel filename is not safe to stage.'
-wheel_info=$("$python_path" -m scanner.deployment inspect-wheel "$wheel") || die 'Generated wheel failed structural and RECORD validation.'
 version=$(WHEEL_INFO="$wheel_info" "$python_path" -c 'import json,os; x=json.loads(os.environ["WHEEL_INFO"]); print(x["version"])')
 wheel_hash=$(WHEEL_INFO="$wheel_info" "$python_path" -c 'import json,os; x=json.loads(os.environ["WHEEL_INFO"]); print(x["sha256"])')
 [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9.+!_-]{0,127}$ && "$wheel_hash" =~ ^[0-9a-f]{64}$ ]] || die 'Validated wheel metadata is not safe to use in runtime paths.'

@@ -8,12 +8,19 @@ import hashlib
 import io
 import os
 import re
+import subprocess
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from scanner.deployment import WheelValidationError, prepare_build_tree, validate_wheel
+from scanner.deployment import (
+    WheelBuildError,
+    WheelValidationError,
+    build_release_wheel,
+    prepare_build_tree,
+    validate_wheel,
+)
 
 
 def _wheel(path, *, tamper_record=False):
@@ -92,7 +99,7 @@ def test_validate_wheel_rejects_replacement_between_record_check_and_hash(tmp_pa
 def test_prepare_build_tree_copies_only_packaging_inputs(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    for name in ("pyproject.toml", "lsm_build_backend.py", "README.md", "main.py"):
+    for name in ("pyproject.toml", "requirements-build.txt", "lsm_build_backend.py", "README.md", "main.py"):
         (source / name).write_text("input", encoding="utf-8")
     for name in ("scanner", "src"):
         (source / name).mkdir()
@@ -107,6 +114,102 @@ def test_prepare_build_tree_copies_only_packaging_inputs(tmp_path):
     assert (destination / "main.py").read_text(encoding="utf-8") == "input"
     assert (destination / "main.py").stat().st_mode & 0o777 == 0o644
     assert not (destination / ".git").exists()
+
+
+def test_isolated_build_uses_selected_python_and_creates_validated_wheel(tmp_path):
+    source = Path(__file__).resolve().parents[1]
+    python = tmp_path / "python311"
+    python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    python.chmod(0o755)
+    destination = tmp_path / "wheel-output"
+    invocations = []
+
+    def runner(command, **kwargs):
+        invocations.append((command, kwargs))
+        if command[1:4] == ["-I", "-m", "venv"]:
+            venv = Path(command[-1])
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").write_text("", encoding="utf-8")
+        elif command[4:6] == ["install", "--isolated"]:
+            requirements = Path(command[-1]).read_text(encoding="utf-8")
+            assert "pip==25.3" in requirements
+            assert "setuptools==80.9.0" in requirements
+        elif command[4:6] == ["wheel", "--isolated"]:
+            assert "--no-build-isolation" in command
+            assert "--no-index" in command
+            wheel_dir = Path(command[command.index("--wheel-dir") + 1])
+            _wheel(wheel_dir / "linuxsecmonitor-1.2.3-py3-none-any.whl")
+        else:
+            raise AssertionError(f"unexpected build command: {command}")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    result = build_release_wheel(source, destination, python, runner=runner)
+
+    assert result.version == "1.2.3"
+    assert result.path == destination / "linuxsecmonitor-1.2.3-py3-none-any.whl"
+    # Debian 12's /usr/bin/python3.11 is used only to create a venv; pip and
+    # setuptools commands are always run using that temporary venv's Python.
+    assert invocations[0][0][:4] == [str(python), "-I", "-m", "venv"]
+    assert all(invocation[0][0] != str(python) for invocation in invocations[1:])
+    assert all("PYTHONPATH" not in invocation[1]["env"] for invocation in invocations)
+    assert not list(tmp_path.glob(".linuxsecmonitor-build-*"))
+
+
+@pytest.mark.parametrize("failure_stage", ["dependencies", "wheel"])
+def test_isolated_build_failure_cleans_build_environment_and_partial_output(tmp_path, failure_stage):
+    source = Path(__file__).resolve().parents[1]
+    python = tmp_path / "python3"
+    python.touch()
+    destination = tmp_path / "wheel-output"
+
+    def runner(command, **kwargs):
+        if command[1:4] == ["-I", "-m", "venv"]:
+            venv = Path(command[-1])
+            (venv / "bin").mkdir(parents=True)
+            (venv / "bin" / "python").touch()
+        elif command[4:6] == ["install", "--isolated"] and failure_stage == "dependencies":
+            raise subprocess.CalledProcessError(1, command)
+        elif command[4:6] == ["wheel", "--isolated"] and failure_stage == "wheel":
+            (destination / "partial.whl").write_bytes(b"partial build output")
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    with pytest.raises(WheelBuildError):
+        build_release_wheel(source, destination, python, runner=runner)
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".linuxsecmonitor-build-*"))
+
+
+def test_installer_avoids_system_setuptools_import_and_preserves_protected_install_checks():
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text(encoding="utf-8")
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    requirements = (root / "requirements-build.txt").read_text(encoding="utf-8")
+    assert "import pip, setuptools" not in installer
+    assert '"$python_path" -m pip' not in installer
+    assert "python=${PYTHON:-/usr/bin/python3}" in installer
+    assert 'python_path=$(/usr/bin/readlink -f -- "$python")' in installer
+    assert "build-wheel" in installer
+    assert "-u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV" in installer
+    assert "trap rollback EXIT" in installer
+    assert '"$stage_dir/$wheel_file"' in installer
+    assert '"$wheel_hash" || die \'Staged wheel hash does not match the validated wheel.\'' in installer
+    assert "setuptools==80.9.0" in requirements
+    assert "pip==25.3" in requirements
+    assert 'requires = ["setuptools>=61"]' in pyproject
+    assert "sys.version_info < (3, 11)" in installer
+    assert installer.index("build-wheel") < installer.index("sudo -v")
+    assert '"$release_dir/venv/bin/python" -I -m pip install --no-deps --no-index' in installer
+    assert 'x["sha256"]' in installer
+    assert '"$old_current" "$swap"' in installer
+    assert 'rm -rf --one-file-system -- "$release_dir"' in installer
+
+
+def test_pinned_pip_runner_uses_a_private_umask_for_wheel_metadata():
+    from scanner.deployment import _ISOLATED_PIP_ENTRYPOINT
+
+    assert "os.umask(0o077)" in _ISOLATED_PIP_ENTRYPOINT
 
 
 def test_prepare_build_tree_rejects_symlink_inputs(tmp_path):

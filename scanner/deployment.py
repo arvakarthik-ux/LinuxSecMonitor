@@ -16,8 +16,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import stat
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from email.parser import BytesParser
@@ -30,11 +32,24 @@ MAX_WHEEL_ENTRIES = 20_000
 MAX_SOURCE_FILE_BYTES = 32 * 1024 * 1024
 MAX_SOURCE_TOTAL_BYTES = 512 * 1024 * 1024
 _EXPECTED_NAME = "linuxsecmonitor"
-_BUILD_INPUTS = ("pyproject.toml", "lsm_build_backend.py", "README.md", "main.py", "scanner", "src")
+_BUILD_INPUTS = (
+    "pyproject.toml", "requirements-build.txt", "lsm_build_backend.py",
+    "README.md", "main.py", "scanner", "src",
+)
+BUILD_TIMEOUT_SECONDS = 300
+_ISOLATED_PIP_ENTRYPOINT = (
+    "import os,sys; os.umask(0o077); "
+    "from pip._internal.cli.main import main; "
+    "raise SystemExit(main(sys.argv[1:]))"
+)
 
 
 class WheelValidationError(ValueError):
     """A candidate wheel is malformed or outside the expected package shape."""
+
+
+class WheelBuildError(RuntimeError):
+    """An isolated, pinned release wheel could not be built."""
 
 
 @dataclass(frozen=True)
@@ -229,6 +244,106 @@ def validate_wheel(path: str | Path) -> ValidatedWheel:
     return ValidatedWheel(candidate.resolve(), name, version, digest, len(files), total)
 
 
+def build_release_wheel(
+    source: str | Path,
+    destination: str | Path,
+    python: str | Path,
+    *,
+    runner=subprocess.run,
+) -> ValidatedWheel:
+    """Build a release wheel with pinned tools in a disposable user venv.
+
+    The selected system interpreter is used only to create the temporary venv.
+    Its pip and setuptools are never imported. The venv's bootstrapped pip is
+    replaced with the pinned build toolchain before the build backend runs.
+    """
+    output = Path(destination).absolute()
+    parent = output.parent
+    if output.exists() or output.is_symlink():
+        raise WheelBuildError("wheel output path already exists")
+    try:
+        parent_info = parent.lstat()
+    except OSError as exc:
+        raise WheelBuildError("wheel output parent is unavailable") from exc
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise WheelBuildError("wheel output parent is not a real directory")
+    selected_python = Path(python)
+    if not selected_python.is_absolute() or not selected_python.is_file():
+        raise WheelBuildError("selected Python interpreter is unavailable")
+
+    output.mkdir(mode=0o700)
+    scratch: Path | None = None
+    action = "temporary build environment creation"
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix=".linuxsecmonitor-build-", dir=parent))
+        scratch_tmp = scratch / "tmp"
+        scratch_tmp.mkdir(mode=0o700)
+        source_tree = prepare_build_tree(source, scratch / "source")
+        environment = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": os.environ.get("HOME", str(Path.home())),
+            "TMPDIR": str(scratch_tmp),
+            "PYTHONNOUSERSITE": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "LC_ALL": "C",
+        }
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+            if key in os.environ:
+                environment[key] = os.environ[key]
+
+        build_venv = scratch / "venv"
+        runner(
+            [str(selected_python), "-I", "-m", "venv", str(build_venv)],
+            cwd=source_tree, env=environment, check=True, timeout=BUILD_TIMEOUT_SECONDS,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        build_python = build_venv / "bin" / "python"
+        if not build_python.is_file():
+            raise WheelBuildError("temporary build environment did not create Python")
+
+        action = "pinned build dependency installation"
+        runner(
+            [
+                str(build_python), "-I", "-c", _ISOLATED_PIP_ENTRYPOINT,
+                "install", "--isolated",
+                "--disable-pip-version-check", "--no-cache-dir", "--no-input",
+                "--no-deps", "--only-binary=:all:", "--requirement",
+                str(source_tree / "requirements-build.txt"),
+            ],
+            cwd=source_tree, env=environment, check=True, timeout=BUILD_TIMEOUT_SECONDS,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+        action = "wheel build"
+        runner(
+            [
+                str(build_python), "-I", "-c", _ISOLATED_PIP_ENTRYPOINT,
+                "wheel", "--isolated",
+                "--disable-pip-version-check", "--no-cache-dir", "--no-deps",
+                "--no-build-isolation", "--no-index", "--wheel-dir", str(output),
+                str(source_tree),
+            ],
+            cwd=source_tree, env=environment, check=True, timeout=BUILD_TIMEOUT_SECONDS,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        wheels = sorted(output.glob("*.whl"))
+        if len(wheels) != 1:
+            raise WheelBuildError("isolated build did not produce exactly one wheel")
+        return validate_wheel(wheels[0])
+    except WheelBuildError:
+        shutil.rmtree(output, ignore_errors=True)
+        raise
+    except subprocess.TimeoutExpired as exc:
+        shutil.rmtree(output, ignore_errors=True)
+        raise WheelBuildError(f"{action} timed out") from exc
+    except (OSError, ValueError, subprocess.SubprocessError, WheelValidationError) as exc:
+        shutil.rmtree(output, ignore_errors=True)
+        raise WheelBuildError(f"{action} failed ({type(exc).__name__})") from exc
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
 def prepare_build_tree(source: str | Path, destination: str | Path) -> Path:
     """Copy only packaging inputs to a clean build tree without following links."""
     source_root = Path(source).resolve(strict=True)
@@ -270,7 +385,10 @@ def prepare_build_tree(source: str | Path, destination: str | Path) -> Path:
             if not src.exists() and not src.is_symlink():
                 continue
             copy_entry(src, destination_root / name)
-        required = ("pyproject.toml", "lsm_build_backend.py", "README.md", "main.py", "scanner", "src")
+        required = (
+            "pyproject.toml", "requirements-build.txt", "lsm_build_backend.py",
+            "README.md", "main.py", "scanner", "src",
+        )
         if any(not (destination_root / item).exists() for item in required):
             raise ValueError("source tree is missing a required build input")
     except BaseException:
@@ -284,6 +402,10 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     inspect_parser = commands.add_parser("inspect-wheel", help="validate wheel without importing it")
     inspect_parser.add_argument("wheel", type=Path)
+    build_parser = commands.add_parser("build-wheel", help="build with pinned isolated packaging tools")
+    build_parser.add_argument("source", type=Path)
+    build_parser.add_argument("destination", type=Path)
+    build_parser.add_argument("--python", required=True, type=Path)
     tree_parser = commands.add_parser("prepare-source", help="copy only known packaging inputs")
     tree_parser.add_argument("source", type=Path)
     tree_parser.add_argument("destination", type=Path)
@@ -295,6 +417,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "error", "error": str(exc)}, sort_keys=True), file=sys.stderr)
             return 1
         print(json.dumps({"status": "prepared", "path": str(destination)}, sort_keys=True))
+        return 0
+    if args.action == "build-wheel":
+        try:
+            result = build_release_wheel(args.source, args.destination, args.python)
+        except WheelBuildError as exc:
+            print(json.dumps({"status": "error", "error": str(exc)}, sort_keys=True), file=sys.stderr)
+            return 1
+        print(json.dumps({"status": "built", **result.to_dict()}, sort_keys=True))
         return 0
     try:
         result = validate_wheel(args.wheel)

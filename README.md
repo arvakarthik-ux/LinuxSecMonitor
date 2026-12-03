@@ -10,8 +10,12 @@ authorization to install the protected runtime and integrations:
 ./install.sh
 ```
 
-The installer requires Python 3.11+, pip/setuptools/venv, Git, `apt-get`,
-`dpkg-deb`, ClamAV (`clamscan` and `freshclam`), systemd, and `sudo`. It installs
+The installer requires Python 3.11+, the system `venv`/`ensurepip` support,
+access to PyPI for pinned build tools, Git, `apt-get`, `dpkg-deb`, ClamAV
+(`clamscan` and `freshclam`), systemd, and `sudo`. It does not require system
+pip or setuptools. It creates a disposable unprivileged build environment with
+`pip==25.3` and `setuptools==80.9.0`, builds and validates the wheel there,
+then discards the build environment before protected installation. It installs
 the runtime under `/opt/linuxsecmonitor`, configures the APT hook and user Git
 wrappers (including `gh repo clone`), and enables the weekly signature timer.
 The source checkout remains separate. The installer has source-level and
