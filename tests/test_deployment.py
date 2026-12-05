@@ -211,19 +211,60 @@ def test_installer_avoids_system_setuptools_import_and_preserves_protected_insta
     assert 'x["sha256"]' in installer
     assert '"$old_current" "$swap"' in installer
     assert 'rm -rf --one-file-system -- "$release_dir"' in installer
-    wrapper_install = next(
-        line for line in installer.splitlines()
-        if "--wrapper-integration install" in line and "RUNTIME_ROOT/current" in line
-    )
-    assert wrapper_install.startswith("(cd / && env ")
+    wrapper_install = installer.split("run_user_wrapper_integration() {", 1)[1].split(
+        "\n}\n", 1,
+    )[0]
+    assert "env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV" in wrapper_install
+    assert '"$runtime_python" -I -m main --wrapper-integration "$action" 2>&1' in wrapper_install
+    assert "printf '%s\\n' \"$output\" >&2" in wrapper_install
     assert "sudo " not in wrapper_install
-    assert "HOME=" not in wrapper_install
     apt_install = next(
         line for line in installer.splitlines()
         if "--apt-integration install" in line and "RUNTIME_ROOT/current" in line
     )
     timer_enable = next(line for line in installer.splitlines() if "systemctl enable --now" in line)
-    assert installer.index(wrapper_install) < installer.index(apt_install) < installer.index(timer_enable)
+    wrapper_install_call = 'run_user_wrapper_integration "$RUNTIME_ROOT/current/venv/bin/python" install || die'
+    assert installer.index(wrapper_install_call) < installer.index(apt_install) < installer.index(timer_enable)
+    assert installer.index("wrapper_attempted=1", installer.index("swap=\"$RUNTIME_ROOT/.current.new")) < installer.index(wrapper_install_call)
+
+
+@pytest.mark.parametrize(
+    ("script_body", "expected_status", "expected_output", "output_stream"),
+    [
+        ("printf 'simulated wrapper failure\\n' >&2; exit 23", 1, "simulated wrapper failure", "stderr"),
+        ("printf 'Wrapper install: succeeded\\n'; exit 0", 0, "Wrapper install: succeeded", "stdout"),
+    ],
+)
+def test_installer_wrapper_integration_preserves_output_and_failure_triggers_rollback(
+    tmp_path, script_body, expected_status, expected_output, output_stream,
+):
+    installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text(encoding="utf-8")
+    function = installer.split("run_user_wrapper_integration() {", 1)[1].split("\n}\n", 1)[0]
+    stub = tmp_path / "runtime-python"
+    stub.write_text(f"#!/bin/sh\n{script_body}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    shell = f'''set -Eeuo pipefail
+run_user_wrapper_integration() {{{function}
+}}
+die() {{ printf 'INSTALLER_ERROR=%s\\n' "$*" >&2; exit 1; }}
+rollback() {{ printf 'ROLLBACK_EXECUTED\\n'; }}
+on_exit() {{ local result=$?; if (( result != 0 )); then rollback; fi; exit "$result"; }}
+trap on_exit EXIT
+run_user_wrapper_integration "$RUNTIME_PYTHON" install || die 'Git wrapper installation failed.'
+'''
+    result = subprocess.run(
+        ["/usr/bin/bash", "-c", shell],
+        env={"PATH": os.defpath, "RUNTIME_PYTHON": str(stub)},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == expected_status
+    stream = result.stderr if output_stream == "stderr" else result.stdout
+    assert expected_output in stream
+    if expected_status:
+        assert "INSTALLER_ERROR=Git wrapper installation failed." in result.stderr
+        assert "ROLLBACK_EXECUTED" in result.stdout
+    else:
+        assert "ROLLBACK_EXECUTED" not in result.stdout
 
 
 def test_installer_runtime_module_commands_use_isolated_python_from_root():
@@ -233,8 +274,11 @@ def test_installer_runtime_module_commands_use_isolated_python_from_root():
 
     assert runtime_commands
     for command in runtime_commands:
-        assert "(cd / &&" in command
         assert "-I -m main" in command
+        if "runtime_python" in command:
+            assert "--wrapper-integration" in command
+            continue
+        assert "(cd / &&" in command
         if "sudo " in command:
             assert "sudo /usr/bin/env -i" in command
             assert "HOME=/root" in command

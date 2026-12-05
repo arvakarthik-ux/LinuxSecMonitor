@@ -2421,6 +2421,33 @@ def test_wrapper_integration_rejects_conflicting_modes(tmp_path):
     assert error.value.code == 2
 
 
+def test_wrapper_integration_install_failure_reports_errors_and_returns_nonzero(
+    tmp_path, monkeypatch,
+):
+    from src.wrapper.install import WrapperInstaller
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setattr(
+        WrapperInstaller,
+        "install",
+        lambda self: SimpleNamespace(
+            success=False,
+            message="install failed",
+            errors=["Could not replace /home/user/.local/bin/lsmonitor-git: permission denied"],
+            modified_files=[],
+            backed_up_files=[],
+            retained_files=[],
+        ),
+    )
+    output = StringIO()
+
+    exit_code = main.main(["--wrapper-integration", "install"], stdout=output)
+
+    assert exit_code != 0
+    assert "Could not replace /home/user/.local/bin/lsmonitor-git: permission denied" in output.getvalue()
+    assert "Wrapper install: failed" in output.getvalue()
+
 def test_wrapper_integration_fails_closed_when_install_package_is_missing(
     monkeypatch, capsys,
 ):

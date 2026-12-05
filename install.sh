@@ -20,6 +20,18 @@ readonly TIMER_SHA256=ff9d4be398cbc4373abcb730615598508dd133bc7312d497bf170f8c90
 die() { printf 'LinuxSecMonitor installer: %s\n' "$*" >&2; exit 1; }
 info() { printf 'LinuxSecMonitor installer: %s\n' "$*"; }
 
+run_user_wrapper_integration() {
+    local runtime_python=$1 action=$2 output status
+    if output=$(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV \
+        "$runtime_python" -I -m main --wrapper-integration "$action" 2>&1); then
+        [[ -z "$output" ]] || printf '%s\n' "$output"
+    else
+        status=$?
+        [[ -z "$output" ]] || printf '%s\n' "$output" >&2
+        return "$status"
+    fi
+}
+
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 cd -- "$repo_root"
 
@@ -475,7 +487,7 @@ activation_swap_created=0
 wrapper_status_before=$(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration status --json) || die 'Could not inspect current user wrapper state before deployment.'
 snapshot_wrapper_state "$wrapper_status_before" || die 'Could not safely snapshot current user wrapper state.'
 wrapper_attempted=1
-(cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration install >/dev/null) || die 'Git wrapper installation failed.'
+run_user_wrapper_integration "$RUNTIME_ROOT/current/venv/bin/python" install || die 'Git wrapper installation failed.'
 export PATH="$HOME/.local/bin:$PATH"
 (cd / && env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV "$RUNTIME_ROOT/current/venv/bin/python" -I -m main --wrapper-integration status --json) | grep -Eq '"via_wrapper": true' || die 'Git wrapper PATH verification failed; open a new shell or repair PATH.'
 

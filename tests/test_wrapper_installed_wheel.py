@@ -438,6 +438,122 @@ class TestInstalledWheelImports:
             assert CHECKOUT not in module_file, module_file
             assert str(REPO_ROOT) not in module_file, module_file
 
+    def test_isolated_fresh_wheel_installs_wrappers_from_root_without_pythonpath(
+        self, venv, tmp_path,
+    ):
+        home = tmp_path / "isolated-invoking-home"
+        home.mkdir()
+        (home / ".bashrc").write_text("# original user config\n", encoding="utf-8")
+        checkout_poison = tmp_path / "checkout-poison"
+        checkout_poison.mkdir()
+        (checkout_poison / "main.py").write_text(
+            "raise RuntimeError('checkout code was imported')\n", encoding="utf-8",
+        )
+        env = _env(home, SYSTEM_PATH)
+        env["PYTHONPATH"] = str(checkout_poison)
+        env["PYTHONHOME"] = str(checkout_poison)
+        env["VIRTUAL_ENV"] = str(checkout_poison)
+
+        proc = _run(
+            [
+                "/usr/bin/env", "-u", "PYTHONPATH", "-u", "PYTHONHOME",
+                "-u", "VIRTUAL_ENV", venv.python, "-I", "-m", "main",
+                "--wrapper-integration", "install",
+            ],
+            env=env,
+            cwd="/",
+        )
+
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Wrapper install: succeeded" in proc.stdout
+        imports = _run(
+            [venv.python, "-I", "-c", "import src.wrapper,src.wrapper.install;print(src.wrapper.install.__file__)"],
+            env=_env(home, SYSTEM_PATH),
+            cwd="/",
+        )
+        assert imports.returncode == 0, imports.stdout + imports.stderr
+        assert str(venv.venv) in imports.stdout
+        wrapper_dir = home / ".local" / "bin"
+        assert (wrapper_dir / "git").is_symlink()
+        shim = wrapper_dir / "lsmonitor-git"
+        assert shim.read_text(encoding="utf-8").startswith(f"#!{venv.python}\n")
+        assert "from scanner.execution_guard import AUTO_TERMINAL" in shim.read_text()
+        assert (home / ".bashrc.linuxsecmonitor.bak").read_text() == (
+            "# original user config\n"
+        )
+        reinstall = _run(
+            [
+                "/usr/bin/env", "-u", "PYTHONPATH", "-u", "PYTHONHOME",
+                "-u", "VIRTUAL_ENV", venv.python, "-I", "-m", "main",
+                "--wrapper-integration", "install",
+            ],
+            env=env,
+            cwd="/",
+        )
+        assert reinstall.returncode == 0, reinstall.stdout + reinstall.stderr
+        assert "Wrapper install: succeeded" in reinstall.stdout
+        assert (home / ".bashrc.linuxsecmonitor.bak").read_text() == (
+            "# original user config\n"
+        )
+
+    def test_git_wrapper_executes_after_isolated_fresh_wheel_install(self, venv, tmp_path):
+        trusted_dirs = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin")
+        if not any(
+            Path(directory).is_dir()
+            and Path(directory).stat().st_uid == 0
+            and not (Path(directory).stat().st_mode & 0o022)
+            for directory in trusted_dirs
+        ):
+            pytest.skip("host provides no root-owned trusted PATH directory for the wrapper child")
+
+        home = tmp_path / "git-wrapper-home"
+        home.mkdir()
+        (home / ".bashrc").write_text("# user config\n", encoding="utf-8")
+        env = _env(home, SYSTEM_PATH)
+        install = _run(
+            ["/usr/bin/env", "-u", "PYTHONPATH", "-u", "PYTHONHOME", "-u", "VIRTUAL_ENV",
+             venv.python, "-I", "-m", "main", "--wrapper-integration", "install"],
+            env=env,
+            cwd="/",
+        )
+        assert install.returncode == 0, install.stdout + install.stderr
+
+        wrapper = home / ".local" / "bin" / "git"
+        result = _run(
+            [wrapper, "--version"],
+            env=_env(home, os.pathsep.join([str(wrapper.parent), SYSTEM_PATH])),
+            cwd="/",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.startswith("git version ")
+
+    def test_isolated_install_reports_real_stale_shell_backup_failure(
+        self, venv, tmp_path,
+    ):
+        home = tmp_path / "stale-backup-home"
+        home.mkdir()
+        rc = home / ".bashrc"
+        original = "# original config\n"
+        rc.write_text(original, encoding="utf-8")
+        env = _env(home, SYSTEM_PATH)
+        command = [
+            "/usr/bin/env", "-u", "PYTHONPATH", "-u", "PYTHONHOME",
+            "-u", "VIRTUAL_ENV", venv.python, "-I", "-m", "main",
+            "--wrapper-integration", "install",
+        ]
+        first = _run(command, env=env, cwd="/")
+        assert first.returncode == 0, first.stdout + first.stderr
+        backup = home / ".bashrc.linuxsecmonitor.bak"
+        backup.write_text("stale backup\n", encoding="utf-8")
+
+        failed = _run(command, env=env, cwd="/")
+
+        assert failed.returncode != 0
+        assert "existing backup" in failed.stdout
+        assert "not a valid pristine LinuxSecMonitor backup" in failed.stdout
+        assert rc.read_text(encoding="utf-8") != original
+        assert backup.read_text(encoding="utf-8") == "stale backup\n"
+
 
 class TestInstallScopingAndFreshShell:
     """Scenarios b and c: install scoping and fresh-shell resolution."""
