@@ -493,9 +493,20 @@ def test_prepare_build_tree_rejects_symlink_inputs(tmp_path):
 def test_installer_pins_systemd_unit_contents_before_root_staging():
     root = Path(__file__).resolve().parents[1]
     installer = (root / "install.sh").read_text(encoding="utf-8")
+    service = (root / "systemd/linuxsecmonitor-signatures.service").read_bytes()
+    expected_service_hash = "eb2f00db7a4c218e5fe2ae695d6b88895d20ac46045c6809a98ef4c3690bcf0d"
+    assert hashlib.sha256(service).hexdigest() == expected_service_hash
+    assert b"ReadWritePaths=/var/lib/clamav /var/log/clamav\n" in service
+    assert b"/run/clamav" not in service
+    for directive in (
+        b"NoNewPrivileges=yes", b"PrivateTmp=yes", b"PrivateDevices=yes",
+        b"ProtectHome=yes", b"ProtectSystem=strict", b"RestrictSUIDSGID=yes",
+        b"LockPersonality=yes", b"MemoryDenyWriteExecute=yes",
+    ):
+        assert directive in service
     expected = {
         "SERVICE_SHA256": hashlib.sha256(
-            (root / "systemd/linuxsecmonitor-signatures.service").read_bytes()
+            service
         ).hexdigest(),
         "TIMER_SHA256": hashlib.sha256(
             (root / "systemd/linuxsecmonitor-signatures.timer").read_bytes()

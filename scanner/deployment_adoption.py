@@ -9,7 +9,8 @@ import re
 import stat
 from pathlib import Path
 
-LEGACY_SERVICE_SHA256 = "40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f"
+LEGACY_SERVICE_SHA256 = "20f0e7dc5cf683fb2af05903795bf9c4eac8377300145011a3147b4067b105c0"
+OLDER_LEGACY_SERVICE_SHA256 = "40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f"
 
 
 def validate_release_marker(content: str, active_release: str) -> tuple[str, str]:
@@ -77,9 +78,9 @@ def validate_systemd_artifacts(
 ) -> None:
     """Validate unit hashes against reviewed installer constants."""
     trusted_service_hashes = (
-        (expected_service_sha256, LEGACY_SERVICE_SHA256)
+        (expected_service_sha256, LEGACY_SERVICE_SHA256, OLDER_LEGACY_SERVICE_SHA256)
         if isinstance(expected_service_sha256, str)
-        else (*expected_service_sha256, LEGACY_SERVICE_SHA256)
+        else (*expected_service_sha256, LEGACY_SERVICE_SHA256, OLDER_LEGACY_SERVICE_SHA256)
     )
     if hashlib.sha256(service).hexdigest() not in trusted_service_hashes:
         raise ValueError("signature service hash differs from reviewed unit")
