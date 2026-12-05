@@ -13,7 +13,8 @@ readonly APT_HOOK="$APT_CONF_DIR/00linuxsecmonitor"
 readonly APT_STATE="$STATE_DIR/apt-integration.json"
 readonly SERVICE_NAME=linuxsecmonitor-signatures.service
 readonly TIMER_NAME=linuxsecmonitor-signatures.timer
-readonly SERVICE_SHA256=40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f
+readonly SERVICE_SHA256=20f0e7dc5cf683fb2af05903795bf9c4eac8377300145011a3147b4067b105c0
+readonly LEGACY_SERVICE_SHA256=40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f
 readonly TIMER_SHA256=ff9d4be398cbc4373abcb730615598508dd133bc7312d497bf170f8c90c4e39e
 
 die() { printf 'LinuxSecMonitor installer: %s\n' "$*" >&2; exit 1; }
@@ -285,7 +286,9 @@ if sudo /usr/bin/test -e "$RECEIPT" || sudo /usr/bin/test -L "$RECEIPT"; then
         sudo /usr/bin/test -f "$unit" && sudo /usr/bin/test ! -L "$unit" || die "Recorded systemd unit is missing or unsafe: $unit"
         sudo /usr/bin/test "$(sudo /usr/bin/stat -c %u:%a "$unit")" = '0:644' || die "Recorded systemd unit has unsafe ownership or mode: $unit"
     done
-    sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}')" = "$existing_service_hash" || die 'Existing signature service differs from the ownership receipt; preserving it.'
+    installed_service_hash=$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}') || die 'Could not verify existing signature service.'
+    [[ "$installed_service_hash" == "$existing_service_hash" ]] || die 'Existing signature service differs from the ownership receipt; preserving it.'
+    [[ "$existing_service_hash" == "$SERVICE_SHA256" || "$existing_service_hash" == "$LEGACY_SERVICE_SHA256" ]] || die 'Existing signature service hash is not an explicitly trusted version; preserving it.'
     sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$TIMER_NAME" | awk '{print $1}')" = "$existing_timer_hash" || die 'Existing signature timer differs from the ownership receipt; preserving it.'
 fi
 
@@ -388,7 +391,7 @@ validate(base64.b64decode(os.environ["APT_HOOK_B64"],validate=True),base64.b64de
             sudo /usr/bin/test -f "$unit_path" && sudo /usr/bin/test ! -L "$unit_path" || die "Adoption refused: systemd unit must be a regular file: $unit"
             [[ $(sudo /usr/bin/stat -c '%F:%u:%a' "$unit_path") == 'regular file:0:644' ]] || die "Adoption refused: systemd unit must be root-owned mode 644: $unit"
         done
-        sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}')" = "$SERVICE_SHA256" || die 'Adoption refused: signature service hash differs from reviewed LinuxSecMonitor unit.'
+        sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}')" = "$SERVICE_SHA256" -o "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$SERVICE_NAME" | awk '{print $1}')" = "$LEGACY_SERVICE_SHA256" || die 'Adoption refused: signature service hash differs from reviewed LinuxSecMonitor units.'
         sudo /usr/bin/test "$(sudo /usr/bin/sha256sum "/etc/systemd/system/$TIMER_NAME" | awk '{print $1}')" = "$TIMER_SHA256" || die 'Adoption refused: signature timer hash differs from reviewed LinuxSecMonitor unit.'
         sudo /usr/bin/systemctl is-enabled --quiet "$TIMER_NAME" || die 'Adoption refused: signature timer is not enabled.'
         sudo /usr/bin/systemctl is-active --quiet "$TIMER_NAME" || die 'Adoption refused: signature timer is not active.'

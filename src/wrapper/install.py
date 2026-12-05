@@ -102,6 +102,59 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
+# Exact pre-AUTO_TERMINAL shim emitted by earlier releases. Keep this template
+# solely for strict ownership recognition during upgrades.
+LEGACY_WRAPPER_TEMPLATE = '''#!{sys_executable}
+# LinuxSecMonitor managed wrapper v1
+"""LinuxSecMonitor wrapper for {command}."""
+
+import sys
+from pathlib import Path
+
+_RECOVERY = (
+    "Recovery: reinstall with 'python -m pip install linuxsecmonitor' or "
+    "remove the wrappers with 'linuxsecmonitor --wrapper-integration uninstall'."
+)
+
+
+def _fail(reason: str) -> int:
+    print(
+        "[LinuxSecMonitor] the {command} wrapper could not start: "
+        + reason
+        + "\\nThis is the LinuxSecMonitor command wrapper; it never falls back "
+        "to executing the unwrapped command.\\n"
+        + _RECOVERY,
+        file=sys.stderr,
+    )
+    return 127
+
+
+def main():
+    try:
+        from src.wrapper.core import CommandWrapper
+        from src.wrapper.path import PathManager
+
+        # Derive the wrapper directory from this script's own location so no
+        # checkout path is ever baked into the generated shim.
+        script_path = Path(__file__).resolve()
+        script_name = script_path.name
+        if script_name.startswith("lsmonitor-"):
+            command = script_name[10:]  # Remove "lsmonitor-" prefix
+        else:
+            command = script_name  # Fallback: basename (symlink name)
+
+        argv = [command] + sys.argv[1:]
+        path_manager = PathManager(script_path.parent)
+        wrapper = CommandWrapper(command, argv, path_manager=path_manager)
+        return wrapper.execute()
+    except Exception as exc:
+        return _fail(type(exc).__name__ + ": " + str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
 # Shell RC configuration markers
 MARKER_START = "# >>> linuxsecmonitor wrapper >>>"
 MARKER_END = "# <<< linuxsecmonitor wrapper <<<"
@@ -154,15 +207,16 @@ class WrapperInstaller:
         if (
             len(lines) < 2
             or not lines[0].startswith("#!")
+            or not os.path.isabs(lines[0][2:])
             or lines[1] != SHIM_OWNERSHIP_MARKER
         ):
             return False
         command = path.name.removeprefix("lsmonitor-")
-        expected = WRAPPER_TEMPLATE.format(
-            command=command,
-            sys_executable=lines[0][2:],
+        executable = lines[0][2:]
+        return any(
+            content == template.format(command=command, sys_executable=executable)
+            for template in (WRAPPER_TEMPLATE, LEGACY_WRAPPER_TEMPLATE)
         )
-        return content == expected
 
     def _is_owned_command_link(self, command: str) -> bool:
         """Return whether a command link targets its verified managed shim."""
@@ -342,38 +396,64 @@ class WrapperInstaller:
 
     def _install_wrappers(self, dry_run: bool) -> list[str]:
         """Install wrapper scripts for all configured commands."""
-        errors = []
+        if dry_run:
+            return []
 
-        for command in self.config.wrapper_commands:
-            wrapper_path = self.path_manager.get_wrapper_path(command)
-            command_path = self.path_manager.get_command_path(command)
+        staged: list[tuple[Path, Path]] = []
+        backups: list[tuple[Path, Path | None]] = []
 
-            if dry_run:
-                continue
+        def temporary_path(parent: Path) -> Path:
+            fd, name = tempfile.mkstemp(prefix=".lsmonitor-", dir=parent)
+            os.close(fd)
+            path = Path(name)
+            path.unlink()
+            return path
 
-            try:
-                # Write wrapper script (internal name). The shim imports the
-                # installed package and pins the installing interpreter; no
-                # checkout path is embedded.
-                with wrapper_path.open("w") as f:
-                    f.write(WRAPPER_TEMPLATE.format(
-                        command=command,
-                        sys_executable=sys.executable,
-                    ))
+        try:
+            # Prepare every new file/link before replacing any existing entry.
+            for command in self.config.wrapper_commands:
+                shim = self.path_manager.get_wrapper_path(command)
+                link = self.path_manager.get_command_path(command)
+                shim_tmp = temporary_path(shim.parent)
+                staged.append((shim_tmp, shim))
+                shim_tmp.write_text(WRAPPER_TEMPLATE.format(
+                    command=command, sys_executable=sys.executable,
+                ), encoding="utf-8")
+                shim_tmp.chmod(0o755)
+                link_tmp = temporary_path(link.parent)
+                staged.append((link_tmp, link))
+                link_tmp.symlink_to(shim.name)
 
-                # Make executable
-                wrapper_path.chmod(0o755)
-
-                # Create command symlink for PATH interception. The preflight
-                # conflict check guarantees the entry is absent or ours.
-                if command_path.exists() or command_path.is_symlink():
-                    command_path.unlink()
-                command_path.symlink_to(wrapper_path.name)
-
-            except (OSError, IOError) as e:
-                errors.append(f"Failed to install wrapper for {command}: {e}")
-
-        return errors
+            for staged_path, destination in staged:
+                backup = None
+                if destination.exists() or destination.is_symlink():
+                    backup = temporary_path(destination.parent)
+                    os.replace(destination, backup)
+                backups.append((destination, backup))
+                os.replace(staged_path, destination)
+        except OSError as exc:
+            for destination, backup in reversed(backups):
+                try:
+                    if destination.exists() or destination.is_symlink():
+                        destination.unlink()
+                    if backup is not None:
+                        os.replace(backup, destination)
+                except OSError:
+                    pass
+            return [f"Failed to install wrappers: {exc}"]
+        finally:
+            for staged_path, _ in staged:
+                try:
+                    staged_path.unlink()
+                except FileNotFoundError:
+                    pass
+        for _, backup in backups:
+            if backup is not None:
+                try:
+                    backup.unlink()
+                except OSError:
+                    pass
+        return []
 
     def _update_shell_rc(self, shell: str, dry_run: bool) -> InstallResult:
         """Update shell RC file with PATH configuration."""

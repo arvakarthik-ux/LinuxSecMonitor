@@ -19,6 +19,7 @@ from src.wrapper.install import (
     install_wrappers,
     uninstall_wrappers,
     WRAPPER_TEMPLATE,
+    LEGACY_WRAPPER_TEMPLATE,
     BASH_RC_TEMPLATE,
     FISH_RC_TEMPLATE,
     MARKER_START,
@@ -60,6 +61,10 @@ class TestWrapperTemplate:
         assert WRAPPER_TEMPLATE.index("try:") < WRAPPER_TEMPLATE.index(
             "from src.wrapper.core import CommandWrapper"
         )
+
+    def test_new_template_uses_automatic_terminal_for_explicit_git_approval(self):
+        assert "from scanner.execution_guard import AUTO_TERMINAL" in WRAPPER_TEMPLATE
+        assert "terminal=AUTO_TERMINAL" in WRAPPER_TEMPLATE
 
 
 class TestBashRCTemplate:
@@ -507,6 +512,88 @@ class TestInstallConflictsAndLifecycle:
         link = self.temp_wrapper_dir / "git"
         assert link.is_symlink()
         assert os.readlink(link) == "lsmonitor-git"
+
+    def test_genuine_legacy_git_wrapper_is_upgraded(self, monkeypatch):
+        self.temp_wrapper_dir.mkdir(parents=True)
+        old = LEGACY_WRAPPER_TEMPLATE.format(command="git", sys_executable=sys.executable)
+        shim = self.temp_wrapper_dir / "lsmonitor-git"
+        shim.write_text(old)
+        shim.chmod(0o755)
+        link = self.temp_wrapper_dir / "git"
+        link.symlink_to(shim.name)
+
+        result = self._install(monkeypatch)
+
+        assert result.success is True, result.errors
+        assert shim.read_text() == WRAPPER_TEMPLATE.format(command="git", sys_executable=sys.executable)
+        assert "terminal=AUTO_TERMINAL" in shim.read_text()
+        assert os.readlink(link) == shim.name
+
+    def test_all_supported_legacy_wrappers_are_upgraded(self, monkeypatch):
+        self.config.wrapper_commands = ["git", "npm", "python"]
+        self.temp_wrapper_dir.mkdir(parents=True)
+        for command in ("git", "npm", "python"):
+            shim = self.temp_wrapper_dir / f"lsmonitor-{command}"
+            shim.write_text(LEGACY_WRAPPER_TEMPLATE.format(command=command, sys_executable=sys.executable))
+            shim.chmod(0o755)
+            (self.temp_wrapper_dir / command).symlink_to(shim.name)
+
+        result = self._install(monkeypatch)
+
+        assert result.success is True, result.errors
+        for command in ("git", "npm", "python"):
+            shim = self.temp_wrapper_dir / f"lsmonitor-{command}"
+            assert shim.read_text() == WRAPPER_TEMPLATE.format(command=command, sys_executable=sys.executable)
+            assert os.readlink(self.temp_wrapper_dir / command) == shim.name
+
+    def test_modified_legacy_wrapper_is_rejected_untouched(self, monkeypatch):
+        self.temp_wrapper_dir.mkdir(parents=True)
+        shim = self.temp_wrapper_dir / "lsmonitor-git"
+        shim.write_text(LEGACY_WRAPPER_TEMPLATE.format(command="git", sys_executable=sys.executable) + "# changed\n")
+        original = shim.read_bytes()
+
+        result = self._install(monkeypatch)
+
+        assert result.success is False
+        assert shim.read_bytes() == original
+        assert not (self.temp_wrapper_dir / "git").exists()
+
+    def test_legacy_wrapper_with_nonabsolute_shebang_is_rejected(self, monkeypatch):
+        self.temp_wrapper_dir.mkdir(parents=True)
+        shim = self.temp_wrapper_dir / "lsmonitor-git"
+        shim.write_text(LEGACY_WRAPPER_TEMPLATE.format(command="git", sys_executable="python"))
+
+        result = self._install(monkeypatch)
+
+        assert result.success is False
+        assert shim.read_text().startswith("#!python\n")
+        assert not (self.temp_wrapper_dir / "git").exists()
+
+    def test_failure_while_upgrading_restores_legacy_wrapper_files(self, monkeypatch):
+        self.temp_wrapper_dir.mkdir(parents=True)
+        shim = self.temp_wrapper_dir / "lsmonitor-git"
+        old = LEGACY_WRAPPER_TEMPLATE.format(command="git", sys_executable=sys.executable)
+        shim.write_text(old)
+        shim.chmod(0o755)
+        link = self.temp_wrapper_dir / "git"
+        link.symlink_to(shim.name)
+        real_replace = os.replace
+        calls = 0
+
+        def fail_once(source, destination):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated replacement failure")
+            return real_replace(source, destination)
+
+        monkeypatch.setattr("src.wrapper.install.os.replace", fail_once)
+        result = self._install(monkeypatch)
+
+        assert result.success is False
+        assert shim.read_text() == old
+        assert stat.S_IMODE(shim.stat().st_mode) == 0o755
+        assert link.is_symlink() and os.readlink(link) == shim.name
 
     def test_reinstall_is_byte_identical(self, monkeypatch):
         bashrc = Path(self.temp_home) / ".bashrc"

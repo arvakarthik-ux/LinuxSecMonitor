@@ -12,13 +12,15 @@ from pathlib import Path
 import pytest
 
 from scanner.apt_lifecycle import hook_contents
+from scanner import deployment_adoption
 from scanner.deployment_adoption import validate_partial_deployment
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "systemd/linuxsecmonitor-signatures.service"
 TIMER = ROOT / "systemd/linuxsecmonitor-signatures.timer"
-SERVICE_HASH = "40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f"
+SERVICE_HASH = "20f0e7dc5cf683fb2af05903795bf9c4eac8377300145011a3147b4067b105c0"
 TIMER_HASH = "ff9d4be398cbc4373abcb730615598508dd133bc7312d497bf170f8c90c4e39e"
+LEGACY_SERVICE_HASH = "40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f"
 
 
 def _fixture(root: Path) -> dict[str, Path | str | int]:
@@ -129,6 +131,22 @@ def test_exact_debian_partial_state_is_valid_adoption_candidate(tmp_path):
     assert stat.S_IMODE((active / "venv").stat().st_mode) == 0o700
 
 
+def test_adoption_validator_recognizes_exact_legacy_service_hash(monkeypatch):
+    real_sha256 = deployment_adoption.hashlib.sha256
+
+    class LegacyDigest:
+        def hexdigest(self):
+            return LEGACY_SERVICE_HASH
+
+    monkeypatch.setattr(deployment_adoption.hashlib, "sha256", lambda data=b"": LegacyDigest() if data == b"legacy" else real_sha256(data))
+    deployment_adoption.validate_systemd_artifacts(b"legacy", TIMER.read_bytes(), SERVICE_HASH, TIMER_HASH)
+
+
+def test_adoption_validator_rejects_modified_service():
+    with pytest.raises(ValueError, match="service hash"):
+        deployment_adoption.validate_systemd_artifacts(b"modified", TIMER.read_bytes(), SERVICE_HASH, TIMER_HASH)
+
+
 @pytest.mark.parametrize("mutation,diagnostic", [
     ("missing_state", "apt-integration.json"),
     ("malformed_state", "malformed JSON"),
@@ -225,6 +243,27 @@ def test_installer_adopts_atomically_and_rollback_restores_all_baseline_artifact
     assert 'sudo /usr/bin/rm -rf --one-file-system -- "$release_dir"' in rollback
     assert 'sudo /usr/bin/rm -rf --one-file-system -- "$old_current"' not in rollback
     assert 'An unrelated signature service already occupies' in installer
+
+
+def test_installer_trusts_receipt_verified_legacy_service_and_updates_receipt_on_success():
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    receipt_check = installer.split("if sudo /usr/bin/test -e \"$RECEIPT\"", 1)[1].split("\nfi", 1)[0]
+    assert f"readonly LEGACY_SERVICE_SHA256={LEGACY_SERVICE_HASH}" in installer
+    assert '[[ "$installed_service_hash" == "$existing_service_hash" ]]' in receipt_check
+    assert '[[ "$existing_service_hash" == "$SERVICE_SHA256" || "$existing_service_hash" == "$LEGACY_SERVICE_SHA256" ]]' in receipt_check
+    assert 'service_sha256=%s\\ntimer_sha256=%s\\n' in installer
+    assert '"$version" "$wheel_hash" "$release_dir" "$SERVICE_SHA256" "$TIMER_SHA256" >"$build_root/deployment.receipt"' in installer
+
+
+def test_upgrade_rollback_restores_original_receipt_service_timer_and_release():
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    rollback = installer.split("rollback() {", 1)[1].split("\non_exit() {", 1)[0]
+    assert 'sudo /usr/bin/install -o root -g root -m 0600 -- "$RECEIPT" "$backup_dir/deployment.receipt"' in installer
+    assert 'sudo /usr/bin/install -o root -g root -m 0600 -- "$backup_dir/deployment.receipt" "$RECEIPT"' in rollback
+    assert '"$backup_dir/$SERVICE_NAME" "/etc/systemd/system/$SERVICE_NAME"' in rollback
+    assert '"$backup_dir/$TIMER_NAME" "/etc/systemd/system/$TIMER_NAME"' in rollback
+    assert 'sudo /usr/bin/mv -Tf -- "$swap" "$RUNTIME_ROOT/current"' in rollback
+    assert 'sudo /usr/bin/systemctl start "$TIMER_NAME"' in rollback
 
 
 def test_installer_wrapper_snapshot_restores_invoking_users_prior_state(tmp_path):

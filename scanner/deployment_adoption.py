@@ -9,6 +9,8 @@ import re
 import stat
 from pathlib import Path
 
+LEGACY_SERVICE_SHA256 = "40aa5f5c8e187e1ac7a81d72cdb8ba355df7653bfba20ad41b87d39e961e9f2f"
+
 
 def validate_release_marker(content: str, active_release: str) -> tuple[str, str]:
     """Validate exact marker fields and their consistency with release name."""
@@ -70,11 +72,16 @@ def validate_apt_artifacts(hook: bytes, state_bytes: bytes, python: str) -> str:
 
 
 def validate_systemd_artifacts(
-    service: bytes, timer: bytes, expected_service_sha256: str,
+    service: bytes, timer: bytes, expected_service_sha256: str | tuple[str, ...],
     expected_timer_sha256: str,
 ) -> None:
     """Validate unit hashes against reviewed installer constants."""
-    if hashlib.sha256(service).hexdigest() != expected_service_sha256:
+    trusted_service_hashes = (
+        (expected_service_sha256, LEGACY_SERVICE_SHA256)
+        if isinstance(expected_service_sha256, str)
+        else (*expected_service_sha256, LEGACY_SERVICE_SHA256)
+    )
+    if hashlib.sha256(service).hexdigest() not in trusted_service_hashes:
         raise ValueError("signature service hash differs from reviewed unit")
     if hashlib.sha256(timer).hexdigest() != expected_timer_sha256:
         raise ValueError("signature timer hash differs from reviewed unit")
