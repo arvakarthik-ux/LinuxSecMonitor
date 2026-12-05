@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -183,24 +184,60 @@ class TestFindShellRCFile:
 class TestGetShellName:
     """Tests for shell name detection."""
 
-    def test_get_shell_name_from_env(self, monkeypatch):
-        monkeypatch.setenv("SHELL", "/bin/bash")
+    @pytest.mark.parametrize(
+        ("environment_shell", "expected"),
+        [("/bin/bash", "bash"), ("/usr/bin/zsh", "zsh"), ("/usr/bin/fish", "fish")],
+    )
+    def test_supported_shell_from_environment(
+        self, monkeypatch, environment_shell, expected,
+    ):
+        monkeypatch.setenv("SHELL", environment_shell)
+        assert get_shell_name() == expected
+
+    @pytest.mark.parametrize(
+        ("environment_shell", "parent_shell", "expected"),
+        [("/bin/sh", "bash", "bash"), ("/bin/dash", "zsh", "zsh")],
+    )
+    def test_unsupported_environment_shell_falls_back_to_supported_parent(
+        self, monkeypatch, environment_shell, parent_shell, expected,
+    ):
+        monkeypatch.setenv("SHELL", environment_shell)
+        psutil = MagicMock()
+        psutil.Process.return_value.name.return_value = parent_shell
+        monkeypatch.setitem(sys.modules, "psutil", psutil)
+
+        assert get_shell_name() == expected
+        psutil.Process.assert_called_once_with(os.getppid())
+
+    def test_unsupported_environment_and_parent_shell_fall_back_to_bash(self, monkeypatch):
+        monkeypatch.setenv("SHELL", "/bin/dash")
+        psutil = MagicMock()
+        psutil.Process.return_value.name.return_value = "sh"
+        monkeypatch.setitem(sys.modules, "psutil", psutil)
+
         assert get_shell_name() == "bash"
 
-    def test_get_shell_name_from_env_zsh(self, monkeypatch):
-        monkeypatch.setenv("SHELL", "/usr/bin/zsh")
-        assert get_shell_name() == "zsh"
-
-    def test_get_shell_name_fallback(self, monkeypatch):
+    def test_missing_environment_shell_uses_supported_parent(self, monkeypatch):
         monkeypatch.delenv("SHELL", raising=False)
-        # Fallback detection must not expose unsupported parent processes.
-        shell = get_shell_name()
-        assert shell in ("bash", "zsh", "fish")
+        psutil = MagicMock()
+        psutil.Process.return_value.name.return_value = "fish"
+        monkeypatch.setitem(sys.modules, "psutil", psutil)
+
+        assert get_shell_name() == "fish"
+        psutil.Process.assert_called_once_with(os.getppid())
 
     def test_get_shell_name_fallback_without_psutil(self, monkeypatch):
         monkeypatch.delenv("SHELL", raising=False)
         with patch("builtins.__import__", side_effect=ImportError):
             assert get_shell_name() == "bash"
+
+    def test_parent_detection_failure_falls_back_to_bash(self, monkeypatch):
+        monkeypatch.setenv("SHELL", "/bin/sh")
+        psutil = MagicMock()
+        psutil.Process.side_effect = RuntimeError("parent process unavailable")
+        monkeypatch.setitem(sys.modules, "psutil", psutil)
+
+        assert get_shell_name() == "bash"
 
 
 class TestVerifyNoRecursion:

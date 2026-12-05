@@ -255,21 +255,25 @@ def find_shell_rc_file(shell: str) -> Optional[Path]:
 
 
 def get_shell_name() -> str:
-    """Detect the user's current shell."""
+    """Detect a supported user shell, falling back safely to bash."""
+    supported_shells = {"bash", "zsh", "fish"}
     shell = os.environ.get("SHELL", "")
     if shell:
-        return Path(shell).name.lower()
+        shell_name = Path(shell).name.lower()
+        if shell_name in supported_shells:
+            return shell_name
 
-    # Fallback: check parent process
+    # An unset or unsupported SHELL value may come from a launcher rather
+    # than the user's interactive shell, so inspect the parent process.
     try:
         import psutil
     except ImportError:
         return "bash"
     try:
         parent_shell = Path(psutil.Process(os.getppid()).name()).name.lower()
-        if parent_shell in {"bash", "zsh", "fish"}:
+        if parent_shell in supported_shells:
             return parent_shell
-    except psutil.NoSuchProcess:
+    except Exception:
         pass
 
-    return "bash"  # Default fallback
+    return "bash"

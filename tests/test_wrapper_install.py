@@ -296,11 +296,12 @@ class TestWrapperInstaller:
         assert status["missing_wrappers"] == []
         assert status["rc_configured"] is True
 
-    def test_install_unsupported_shell(self, monkeypatch):
+    @pytest.mark.parametrize("shell", ["sh", "csh"])
+    def test_install_unsupported_shell(self, monkeypatch, shell):
         self._mock_home(monkeypatch)
         installer = WrapperInstaller(self.config)
 
-        result = installer.install("csh", dry_run=False)
+        result = installer.install(shell, dry_run=False)
         assert result.success is False
         assert "Unsupported shell" in result.message
 
