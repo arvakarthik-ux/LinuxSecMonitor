@@ -31,6 +31,22 @@ def test_terminal_report_is_boxed_aligned_and_has_required_fields():
         assert field in rendered
 
 
+def test_terminal_report_uses_requested_fixed_width():
+    rendered = render_terminal({
+        "repository": "/tmp/example-repository-with-a-long-name",
+        "coverage_complete": True,
+        "malware_findings": [],
+        "security_findings": [],
+        "scanner_errors": {},
+        "coverage_limitations": [],
+        "inventory_summary": {"files_observed": 1, "files_scanned": 1, "files_skipped": 0},
+        "malware_summary": {"files_scanned": 1, "entries_skipped": 0},
+    }, width=52)
+
+    assert {len(line) for line in rendered.splitlines()} == {52}
+    assert all(line.startswith("+") and line.endswith("+") for line in (rendered.splitlines()[0], rendered.splitlines()[-1]))
+
+
 def test_malware_explanation_states_unknown_behavior_without_inventing():
     report = {
         "repository": "/tmp/repo",

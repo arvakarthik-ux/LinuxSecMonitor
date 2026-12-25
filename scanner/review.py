@@ -6,9 +6,10 @@ are requested by the caller only after the user selects CONTINUE.
 
 from __future__ import annotations
 
+import fcntl
 import os
-import json
 import select
+import struct
 import termios
 import time
 import tty
@@ -82,65 +83,106 @@ def interactive_review(
     except (AttributeError, OSError, ValueError, termios.error):
         return ReviewDecision("blocked", "interactive terminal unavailable")
 
+    raw_mode = False
+
     def write(value: str) -> None:
+        # OPOST is disabled in raw mode. Emit CRLF explicitly so each row
+        # starts at column zero on terminals that otherwise keep the column.
+        if raw_mode:
+            value = value.replace("\r\n", "\n").replace("\n", "\r\n")
         try:
             terminal.write(value.encode("utf-8"))
         except TypeError:
             terminal.write(value)  # type: ignore[arg-type]
         terminal.flush()
 
-    def read_key(deadline: float) -> str | None:
+    def terminal_size() -> tuple[int, int]:
+        try:
+            rows, columns, _, _ = struct.unpack(
+                "HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+            )
+            if rows == 0 or columns == 0:
+                return 24, 80
+            return max(1, rows), max(20, columns)
+        except (OSError, AttributeError, struct.error):
+            return 24, 80
+
+    def read_key(deadline: float, previous_size: tuple[int, int]) -> tuple[str | None, tuple[int, int]]:
         while time.monotonic() < deadline:
+            current_size = terminal_size()
+            if current_size != previous_size:
+                return "resize", current_size
             try:
-                ready, _, _ = select.select([fd], [], [], min(0.25, deadline - time.monotonic()))
+                ready, _, _ = select.select([fd], [], [], min(0.1, deadline - time.monotonic()))
             except (OSError, ValueError):
-                return None
+                return None, previous_size
             if not ready:
                 continue
             try:
                 value = os.read(fd, 1)
             except OSError:
-                return None
+                return None, previous_size
             if not value:
-                return None
+                return None, previous_size
             if value == b"\x03":
-                return "interrupt"
+                return "interrupt", previous_size
             if value in (b"\r", b"\n"):
-                return "enter"
+                return "enter", previous_size
             if value == b"\x1b":
                 try:
-                    ready, _, _ = select.select([fd], [], [], 0.1)
+                    ready, _, _ = select.select([fd], [], [], 0.2)
                     if not ready:
-                        return "other"
+                        return "other", previous_size
                     first = os.read(fd, 1)
-                    if first != b"[":
-                        return "other"
-                    ready, _, _ = select.select([fd], [], [], 0.1)
-                    if not ready:
-                        return "other"
-                    tail = os.read(fd, 1)
+                    if first not in (b"[", b"O"):
+                        return "other", previous_size
+                    # Consume bounded CSI modifier bytes, then interpret the
+                    # final arrow byte. This handles xterm and application mode.
+                    tail = b""
+                    for _ in range(8):
+                        ready, _, _ = select.select([fd], [], [], 0.1)
+                        if not ready:
+                            break
+                        tail = os.read(fd, 1)
+                        if tail in (b"A", b"B") or (tail and tail[0] >= 0x40):
+                            break
                 except OSError:
-                    return None
-                return {b"A": "up", b"B": "down"}.get(tail, "other")
-            return value.decode("ascii", errors="ignore").lower()
-        return None
+                    return None, previous_size
+                return {b"A": "up", b"B": "down"}.get(tail, "other"), previous_size
+            return value.decode("ascii", errors="ignore").lower(), previous_size
+        return None, previous_size
 
     try:
         tty.setraw(fd)
-        write("\nLinuxSecMonitor\n")
-        write(f"Operation: {operation}\nTarget: {target}\n\n{report}\n")
+        raw_mode = True
+        rows, columns = terminal_size()
+        write(f"\r\nLinuxSecMonitor — {operation}\r\nTarget: {target}\r\n\r\n{report}\r\n")
         options = ["CONTINUE", "STOP", "DELETE CLONED REPOSITORY"]
         selected = 0
         deadline = time.monotonic() + max(0.1, timeout)
+        menu_rows = 4
+        first_draw = True
         while True:
-            write("\n")
+            if not first_draw:
+                write(f"\x1b[{menu_rows}A")
+            first_draw = False
+            menu = []
             for index, label in enumerate(options):
                 marker = ">" if selected == index else " "
                 suffix = " (disabled)" if index == 0 and not continue_enabled else ""
-                write(f"{marker} {label}{suffix}\n")
-            if not continue_enabled and blocked_reason:
-                write(f"CONTINUE unavailable: {blocked_reason}\n")
-            key = read_key(deadline)
+                menu.append(f"{marker} {label}{suffix}")
+            menu.append(
+                f"CONTINUE unavailable: {blocked_reason}"
+                if not continue_enabled and blocked_reason
+                else "Use Up/Down arrows, Enter to select, Ctrl+C to cancel."
+            )
+            for line in menu:
+                # Leave the last terminal cell unused to avoid auto-wrap.
+                write("\x1b[2K" + line[:max(1, columns - 1)] + "\r\n")
+            key, new_size = read_key(deadline, (rows, columns))
+            if key == "resize":
+                rows, columns = new_size
+                continue
             if key is None or key == "interrupt":
                 return ReviewDecision("blocked", "timeout, EOF, interrupt, or terminal disconnect")
             if key == "up":
@@ -155,12 +197,14 @@ def interactive_review(
                     if remember_hashes:
                         try:
                             termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                            raw_mode = False
                             write("\nRemember this decision? Type REMEMBER to request allowlisting these exact hashes, or press Enter to skip: ")
                             remember = _read_confirmation_line(fd, deadline) == "REMEMBER"
                         except (EOFError, OSError, KeyboardInterrupt, termios.error, AttributeError):
                             remember = False
                         finally:
                             tty.setraw(fd)
+                            raw_mode = True
                     return ReviewDecision("continue", remember=remember)
                 if selected == 1:
                     return ReviewDecision("stop", "user stopped")
@@ -170,12 +214,16 @@ def interactive_review(
                 if not delete_preview:
                     write("The exact deletion path list is unavailable; deletion is refused.\n")
                     return ReviewDecision("stop", "deletion path list unavailable")
-                write("Exact absolute paths eligible for deletion:\n")
-                for item in delete_preview:
-                    write("  " + json.dumps(item, ensure_ascii=True) + "\n")
-                write("Confirm deletion by typing DELETE, then press Enter: ")
+                write(
+                    "Permanent deletion summary:\n"
+                    f"Repository: {delete_preview[0]}\n"
+                    f"Files and directories eligible for deletion: {len(delete_preview)}\n"
+                    "WARNING: This permanently deletes the repository and its contents.\n"
+                    "Type DELETE to confirm. "
+                )
                 # Leave raw mode for canonical confirmation input.
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                raw_mode = False
                 try:
                     answer = terminal.readline()
                     if isinstance(answer, bytes):
@@ -185,6 +233,7 @@ def interactive_review(
                     answer = ""
                 finally:
                     tty.setraw(fd)
+                    raw_mode = True
                 if answer != "DELETE":
                     write("Deletion cancelled. The operation remains stopped.\n")
                     return ReviewDecision("stop", "deletion not confirmed")

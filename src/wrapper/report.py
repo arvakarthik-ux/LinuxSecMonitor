@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-import textwrap
+import unicodedata
 from typing import Any
 
 from scanner.repository_malware_scanner import MAX_REPORTED_SKIP_SIZE_BYTES
@@ -382,7 +382,7 @@ def render_json(report: dict[str, Any]) -> str:
     return json.dumps(redact_sensitive(report), indent=2, sort_keys=True)
 
 
-def render_terminal(report: dict[str, Any]) -> str:
+def render_terminal(report: dict[str, Any], *, width: int = 96) -> str:
     from scanner.signature_info import freshness_warning, signature_info
 
     signatures = signature_info()
@@ -602,23 +602,61 @@ def render_terminal(report: dict[str, Any]) -> str:
         ))
     if report.get("repository_changed_during_scan"):
         lines.append("BLOCKED: repository content changed during scanning")
-    return _format_terminal_box(lines)
+    return _format_terminal_box(lines, width=width)
+
+
+def _display_width(value: str) -> int:
+    """Measure terminal cells without counting combining characters twice."""
+    width = 0
+    for character in value:
+        if unicodedata.combining(character):
+            continue
+        width += 2 if unicodedata.east_asian_width(character) in {"W", "F"} else 1
+    return width
+
+
+def _wrap_terminal_line(value: str, width: int) -> list[str]:
+    """Wrap one report row to a fixed number of terminal cells."""
+    if not value:
+        return [""]
+    rows: list[str] = []
+    remaining = value
+    while _display_width(remaining) > width:
+        cells = 0
+        split_at = 0
+        last_space = 0
+        for index, character in enumerate(remaining):
+            character_width = (
+                0 if unicodedata.combining(character)
+                else 2 if unicodedata.east_asian_width(character) in {"W", "F"}
+                else 1
+            )
+            if cells + character_width > width:
+                break
+            cells += character_width
+            split_at = index + 1
+            if character.isspace():
+                last_space = split_at
+        boundary = last_space if last_space else split_at
+        if boundary <= 0:
+            boundary = 1
+        row = remaining[:boundary].rstrip()
+        rows.append(row)
+        remaining = remaining[boundary:].lstrip()
+    rows.append(remaining)
+    return rows
 
 
 def _format_terminal_box(lines: list[str], *, width: int = 96) -> str:
-    """Wrap report rows into a fixed-width, terminal-safe ASCII box."""
+    """Wrap report rows into a box whose borders fit a terminal width."""
+    width = max(20, min(160, int(width)))
     inner_width = width - 4
     rows: list[str] = []
     for line in lines:
-        wrapped = textwrap.wrap(
-            str(line), width=inner_width, break_long_words=True,
-            break_on_hyphens=False,
-        )
-        rows.extend(wrapped or [""])
-    content_width = max((len(row) for row in rows), default=0)
-    border = "+" + "-" * (content_width + 2) + "+"
+        rows.extend(_wrap_terminal_line(str(line), inner_width))
+    border = "+" + "-" * (width - 2) + "+"
     return "\n".join((
         border,
-        *("| " + row.ljust(content_width) + " |" for row in rows),
+        *("| " + row + " " * (inner_width - _display_width(row)) + " |" for row in rows),
         border,
     ))

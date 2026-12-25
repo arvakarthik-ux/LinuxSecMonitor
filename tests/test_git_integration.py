@@ -907,9 +907,31 @@ class TestCloneReviewFailClosed:
         captured = capsys.readouterr()
         assert "snapshot review accepted" in captured.err
 
-    def test_allowlisted_repository_suppresses_heuristics_for_exact_snapshot(self, tmp_path, monkeypatch, capsys):
+    def test_interactive_clone_passes_report_once_without_duplicate_stderr(self, tmp_path, monkeypatch, capsys):
+        destination = self._destination(tmp_path)
+        received = []
+
+        def capture_menu(**kwargs):
+            received.append(kwargs["report"])
+            return ReviewDecision("stop", "user stopped")
+
+        monkeypatch.setattr("scanner.review.interactive_review", capture_menu)
+        terminal = _QueueTerminal([])
+        exit_code = self._review(destination, complete_scan_side_effect, terminal)
+
+        assert exit_code == 1
+        assert len(received) == 1
+        assert received[0].count("LinuxSecMonitor - Repository Scan Report") == 1
+        assert "LinuxSecMonitor - Repository Scan Report" not in capsys.readouterr().err
+
+    def test_allowlisted_repository_suppresses_heuristics_for_exact_snapshot(self, tmp_path, monkeypatch):
         destination = self._destination(tmp_path)
         content_hash = repository_content_hash(destination)
+        menu_reports = []
+        monkeypatch.setattr(
+            "scanner.review.interactive_review",
+            lambda **kwargs: menu_reports.append(kwargs["report"]) or ReviewDecision("continue"),
+        )
         monkeypatch.setattr(
             "scanner.allowlist.load_hashes",
             lambda: frozenset({"sha256:" + content_hash}),
@@ -928,7 +950,7 @@ class TestCloneReviewFailClosed:
             destination, scan_with_finding, _QueueTerminal(["RUN\n"]))
 
         assert exit_code == 0
-        output = capsys.readouterr().err
+        output = "\n".join(menu_reports)
         assert "✓ Previously reviewed (hash: " + content_hash[:12] + "...)" in output
         assert "risky-install-script" not in output
 
@@ -1084,8 +1106,13 @@ class TestCloneReviewFailClosed:
         assert result["operation"] == "git-clone"
         assert "report" in result
 
-    def test_high_finding_is_displayed_and_run_accepts(self, tmp_path, capsys):
+    def test_high_finding_is_displayed_and_run_accepts(self, tmp_path, monkeypatch):
         destination = self._destination(tmp_path)
+        menu_reports = []
+        monkeypatch.setattr(
+            "scanner.review.interactive_review",
+            lambda **kwargs: menu_reports.append(kwargs["report"]) or ReviewDecision("continue"),
+        )
 
         def scan_side_effect(root):
             result = complete_scan_side_effect(root)
@@ -1100,9 +1127,9 @@ class TestCloneReviewFailClosed:
         exit_code = self._review(
             destination, scan_side_effect, _QueueTerminal(["RUN\n"]))
         assert exit_code == 0
-        captured = capsys.readouterr()
-        assert "[HIGH]" in captured.err
-        assert "setup.py" in captured.err
+        output = "\n".join(menu_reports)
+        assert "[HIGH]" in output
+        assert "setup.py" in output
 
     def test_post_prompt_mutation_invalidates_and_leaves_clone(self, tmp_path, capsys):
         destination = self._destination(tmp_path)

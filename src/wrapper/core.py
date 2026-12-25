@@ -818,7 +818,6 @@ class CommandWrapper:
                 file=sys.stderr,
             )
             return 1
-        print(render_terminal(report), file=sys.stderr)
         delete_paths = None
         if tree_identity is not None:
             try:
@@ -826,6 +825,10 @@ class CommandWrapper:
             except OSError:
                 delete_paths = None
         from scanner.review import interactive_review
+        try:
+            report_width = max(20, min(96, os.get_terminal_size(approval_terminal.fileno()).columns))
+        except (AttributeError, OSError, ValueError):
+            report_width = 96
         remember_hashes = []
         if (
             report.get("coverage_complete") is True
@@ -838,7 +841,7 @@ class CommandWrapper:
         menu = interactive_review(
             operation="Git clone",
             target=str(root),
-            report=render_terminal(report),
+            report=render_terminal(report, width=report_width),
             continue_enabled=blocked_reason is None,
             blocked_reason=blocked_reason,
             terminal=approval_terminal,

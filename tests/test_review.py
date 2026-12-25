@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import os
 import pty
+import fcntl
+import re
 import select
+import struct
 import threading
 import time
 import termios
@@ -10,9 +13,48 @@ import termios
 from scanner.review import interactive_review
 
 
+def _visible_screen(output: str) -> list[str]:
+    """Apply the small ANSI subset used by the review UI."""
+    screen = [""]
+    row = column = 0
+    index = 0
+    while index < len(output):
+        if output.startswith("\x1b[", index):
+            match = re.match(r"\x1b\[([0-9]*)([A-K])", output[index:])
+            if match:
+                amount = int(match.group(1) or "1")
+                command = match.group(2)
+                if command == "A":
+                    row = max(0, row - amount)
+                elif command == "K":
+                    while len(screen) <= row:
+                        screen.append("")
+                    screen[row] = ""
+                    column = 0
+                index += len(match.group(0))
+                continue
+        if output.startswith("\r\n", index):
+            column = 0
+            row += 1
+            while len(screen) <= row:
+                screen.append("")
+            index += 2
+            continue
+        if output[index] == "\r":
+            column = 0
+            index += 1
+            continue
+        while len(screen[row]) < column:
+            screen[row] += " "
+        screen[row] = screen[row][:column] + output[index] + screen[row][column + 1:]
+        column += 1
+        index += 1
+    return screen
+
+
 def _run_with_keys(
     keys: bytes, *, enabled: bool = True, delete=None,
-    remember_hashes=None, timeout: float = 2,
+    remember_hashes=None, delete_preview=None, timeout: float = 2,
 ):
     master, slave = pty.openpty()
     terminal = os.fdopen(slave, "r+b", buffering=0)
@@ -34,7 +76,10 @@ def _run_with_keys(
             operation="APT install", target="demo 1 amd64", report="Coverage: complete",
             continue_enabled=enabled, blocked_reason="test block" if not enabled else None,
             terminal=terminal, timeout=timeout, delete=delete,
-            delete_preview=["/tmp/clone", "/tmp/clone/file"] if delete else None,
+            delete_preview=(
+                delete_preview if delete_preview is not None
+                else (["/tmp/clone", "/tmp/clone/file"] if delete else None)
+            ),
             remember_hashes=remember_hashes,
         )
         worker.join(2)
@@ -57,7 +102,56 @@ def test_menu_uses_arrow_navigation_and_restores_terminal():
 def test_menu_displays_three_separate_choices():
     result, _, _, output = _run_with_keys(b"\r")
     assert result.action == "continue"
-    assert "> CONTINUE\n  STOP\n  DELETE CLONED REPOSITORY" in output
+    visible = _visible_screen(output)
+    assert any(line.startswith("> CONTINUE") for line in visible)
+    assert any(line.startswith("  STOP") for line in visible)
+    assert any(line.startswith("  DELETE CLONED REPOSITORY") for line in visible)
+    assert output.count("Coverage: complete") == 1
+
+
+def test_menu_redraw_keeps_exactly_one_menu_and_selection():
+    result, _, _, output = _run_with_keys(b"\x1b[B\r")
+    assert result.action == "stop"
+    visible = _visible_screen(output)
+    assert sum(line.startswith("> CONTINUE") for line in visible) == 0
+    assert sum(line.startswith("  CONTINUE") for line in visible) == 1
+    assert sum(line.startswith("> STOP") for line in visible) == 1
+    assert sum(line.startswith("  DELETE CLONED REPOSITORY") for line in visible) == 1
+    assert "\r\n" in output
+
+
+def test_resize_redraws_menu_and_restores_terminal():
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    terminal = os.fdopen(slave, "r+b", buffering=0)
+    original = termios.tcgetattr(slave)
+
+    def send_after_resize():
+        time.sleep(0.08)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 60, 0, 0))
+        time.sleep(0.08)
+        os.write(master, b"\x1b[B\r")
+
+    worker = threading.Thread(target=send_after_resize)
+    worker.start()
+    try:
+        result = interactive_review(
+            operation="Git clone", target="repo", report="Coverage: complete",
+            continue_enabled=True, terminal=terminal, timeout=2,
+        )
+        worker.join(2)
+        assert result.action == "stop"
+        assert "\x1b[4A" in os.read(master, 65536).decode("utf-8", "replace")
+        assert termios.tcgetattr(slave) == original
+    finally:
+        terminal.close()
+        os.close(master)
+
+
+def test_ctrl_c_cancels_and_restores_terminal():
+    result, restored, original, _ = _run_with_keys(b"\x03")
+    assert result.action == "blocked"
+    assert restored == original
 
 
 def test_menu_exposes_nested_remember_confirmation():
@@ -163,6 +257,23 @@ def test_delete_calls_validated_operation_callback_after_confirmation():
     )
     assert result.action == "stop"
     assert deleted == [True]
+
+
+def test_delete_confirmation_shows_compact_summary_without_listing_paths():
+    deleted = []
+    result, _, _, output = _run_with_keys(
+        (b"\x1b[B\x1b[B\r", b"no\n"),
+        delete=lambda: deleted.append(True) or True,
+        delete_preview=["/tmp/reviewed-clone", "/tmp/reviewed-clone/a", "/tmp/reviewed-clone/nested"],
+    )
+    assert result.reason == "deletion not confirmed"
+    assert "Repository: /tmp/reviewed-clone" in output
+    assert "Files and directories eligible for deletion: 3" in output
+    assert "WARNING: This permanently deletes the repository and its contents." in output
+    assert "Type DELETE to confirm." in output
+    assert "/tmp/reviewed-clone/a" not in output
+    assert "/tmp/reviewed-clone/nested" not in output
+    assert deleted == []
 
 
 def test_deletion_callback_failure_refuses_deletion():
