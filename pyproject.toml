@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest>=7.0"]
+test = ["pytest>=7.0", "build>=1.2", "setuptools>=61"]
 
 [project.scripts]
 linuxsecmonitor = "main:main"

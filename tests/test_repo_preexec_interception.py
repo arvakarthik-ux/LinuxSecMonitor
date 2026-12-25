@@ -210,7 +210,7 @@ def installed_wrapper(tmp_path_factory):
     build_env = _env(build_home, os.environ.get("PATH", "/usr/bin:/bin"))
     built = _run(
         [
-            "/usr/bin/python3",
+            sys.executable,
             "-m",
             "build",
             "--no-isolation",

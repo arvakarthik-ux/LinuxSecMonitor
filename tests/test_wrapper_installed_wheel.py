@@ -336,7 +336,7 @@ def built_wheel(tmp_path_factory):
     build_home = tmp_path_factory.mktemp("build-home")
     proc = _run(
         [
-            "/usr/bin/python3", "-m", "build", "--no-isolation", "--wheel",
+            sys.executable, "-m", "build", "--no-isolation", "--wheel",
             "--outdir", str(dist), str(REPO_ROOT),
         ],
         env=_env(build_home, os.environ.get("PATH", SYSTEM_PATH)),
