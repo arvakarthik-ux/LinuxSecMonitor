@@ -147,6 +147,19 @@ class TestGitCloneWorkflow:
         tier, _ = classifier.classify("git", ["git", "clone", "https://github.com/user/repo.git"])
         assert tier == Tier.TIER_1_DANGEROUS
 
+    def test_clone_after_global_config_still_uses_clone_workflow(self, tmp_path):
+        argv = ["git", "-c", "credential.helper=", "clone", "https://example.test/org/repo.git"]
+        classifier = CommandClassifier()
+        tier, _ = classifier.classify("git", argv)
+        wrapper = CommandWrapper("git", argv, cwd=tmp_path)
+
+        invocation = parse_clone_invocation(argv, tmp_path)
+
+        assert tier == Tier.TIER_1_DANGEROUS
+        assert wrapper._is_clone_invocation()
+        assert invocation.error is None
+        assert invocation.destination == tmp_path / "repo"
+
     def test_clone_with_directory_tier1(self):
         """git clone with target directory should be Tier 1."""
         classifier = CommandClassifier()

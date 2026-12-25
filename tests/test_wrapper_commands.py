@@ -162,6 +162,29 @@ class TestTier3Commands:
         tier, reason = self.classifier.classify("git", ["git", "--help"])
         assert tier == Tier.TIER_3_PASSTHROUGH
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ("git", "-c", "core.editor=true", "--version"),
+            ("git", "-c", "core.editor=true", "--help"),
+        ],
+    )
+    def test_git_global_config_then_information_is_tier3(self, argv):
+        tier, reason = self.classifier.classify("git", argv)
+        assert tier == Tier.TIER_3_PASSTHROUGH
+
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            (("git", "-c", "core.editor=true", "commit"), Tier.TIER_1_DANGEROUS),
+            (("git", "-c", "core.editor=true", "status"), Tier.TIER_2_WARN),
+            (("git", "-C", "/tmp", "--version"), Tier.TIER_2_WARN),
+        ],
+    )
+    def test_git_global_options_do_not_weaken_operation_tiers(self, argv, expected):
+        tier, reason = self.classifier.classify("git", argv)
+        assert tier == expected
+
     def test_npm_version_tier3(self):
         tier, reason = self.classifier.classify("npm", ["npm", "--version"])
         assert tier == Tier.TIER_3_PASSTHROUGH

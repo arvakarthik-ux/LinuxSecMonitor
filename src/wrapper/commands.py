@@ -206,8 +206,13 @@ class CommandClassifier:
 
         subcommand_index = 1
         if command_name == "git":
-            from .git_clone import git_subcommand_index
+            from .git_clone import (
+                git_informational_option_index,
+                git_subcommand_index,
+            )
             subcommand_index = git_subcommand_index(argv) or 1
+            if git_informational_option_index(argv) is not None:
+                return Tier.TIER_3_PASSTHROUGH
         if subcommand_index >= len(argv):
             return self._default_tier(command_name)
         subcommand = argv[subcommand_index].lower()

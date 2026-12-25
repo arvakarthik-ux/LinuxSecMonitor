@@ -145,8 +145,8 @@ def _resolve_destination(base: Path, destination_arg: str) -> Path | None:
         return None
 
 
-def git_subcommand_index(argv: Sequence[str]) -> int | None:
-    """Return the git subcommand position after supported global options."""
+def _git_global_options_end(argv: Sequence[str]) -> int | None:
+    """Return the first token after supported Git global options."""
     if not argv or Path(argv[0]).name.lower() != "git":
         return None
     value_options = {"-c", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
@@ -155,16 +155,32 @@ def git_subcommand_index(argv: Sequence[str]) -> int | None:
     while index < len(argv):
         token = argv[index]
         if token in value_options:
+            if index + 1 >= len(argv):
+                return None
             index += 2
         elif any(token.startswith(option + "=") for option in value_options if option.startswith("--")):
             index += 1
         elif token in boolean_options:
             index += 1
-        elif token.startswith("-"):
-            return None
         else:
             return index
     return None
+
+
+def git_subcommand_index(argv: Sequence[str]) -> int | None:
+    """Return the git subcommand position after supported global options."""
+    index = _git_global_options_end(argv)
+    if index is None or argv[index].startswith("-"):
+        return None
+    return index
+
+
+def git_informational_option_index(argv: Sequence[str]) -> int | None:
+    """Return a supported informational flag after supported global options."""
+    index = _git_global_options_end(argv)
+    if index is None or index != len(argv) - 1:
+        return None
+    return index if argv[index] in {"--help", "--version"} else None
 
 
 def parse_clone_invocation(argv: Sequence[str], cwd: str | Path) -> CloneInvocation:
