@@ -134,6 +134,7 @@ from pathlib import Path
 from src.wrapper import scanners
 from src.wrapper.approval import ApprovalManager
 from scanner import execution_guard
+from scanner import repository_security_scanner
 from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
 
 
@@ -195,6 +196,7 @@ def _tracked_confirm_execution(*, terminal=None, prompt=None):
 
 
 execution_guard.confirm_execution = _tracked_confirm_execution
+repository_security_scanner._system_git_config_path = lambda: Path("/etc/gitconfig")
 """,
         encoding="utf-8",
     )

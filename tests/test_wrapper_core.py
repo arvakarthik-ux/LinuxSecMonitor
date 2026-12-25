@@ -597,8 +597,14 @@ class TestScannerIntegration:
     @patch("src.wrapper.report.build_unified_report")
     @patch("src.wrapper.approval.ApprovalManager.request_approval")
     @patch("src.wrapper.approval.ApprovalManager.consume")
-    def test_tier1_calls_scanners(self, mock_consume, mock_request, mock_report, mock_scan, mock_run):
+    def test_tier1_calls_scanners(self, mock_consume, mock_request, mock_report, mock_scan, mock_run, monkeypatch):
         """Test Tier 1 execution calls scanner orchestration."""
+        import scanner.repository_security_scanner as git_security
+
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.setattr(
+            git_security, "_system_git_config_path", lambda: Path("/etc/gitconfig"),
+        )
         mock_scan.return_value = {
             "coverage_complete": True,
             "repository_content_hash": "abc123",
@@ -637,8 +643,14 @@ class TestScannerIntegration:
     @patch("src.wrapper.core.CommandWrapper._run_command")
     @patch("src.wrapper.scanners.ScannerOrchestrator.scan")
     @patch("src.wrapper.report.build_unified_report")
-    def test_tier2_runs_scans(self, mock_report, mock_scan, mock_run):
+    def test_tier2_runs_scans(self, mock_report, mock_scan, mock_run, monkeypatch):
         """Test Tier 2 execution runs scanner orchestration."""
+        import scanner.repository_security_scanner as git_security
+
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.setattr(
+            git_security, "_system_git_config_path", lambda: Path("/etc/gitconfig"),
+        )
         mock_scan.return_value = {
             "coverage_complete": True,
             "repository_content_hash": "abc123",
@@ -744,6 +756,14 @@ class TestRunCommandChildEnvironment:
             wrapper_core, "build_gui_session_environment",
             lambda: {"DISPLAY": ":test", "XDG_RUNTIME_DIR": "/run/user/1000"},
         )
+        path_resolve = Path.resolve
+
+        def resolve_vscode_path(path, *, strict=False):
+            if path == Path("/usr/bin/code"):
+                return Path("/usr/share/code/bin/code")
+            return path_resolve(path, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve_vscode_path)
         monkeypatch.setattr(
             wrapper_core.subprocess, "run",
             lambda argv, **kwargs: captured.update(argv=argv, **kwargs)

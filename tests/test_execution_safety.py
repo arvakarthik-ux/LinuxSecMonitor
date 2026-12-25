@@ -35,10 +35,14 @@ class TestTrustedExecutableResolution:
         # It should not search in user directories or temp directories
         result = self.manager.resolve_trusted_executable("ls")
         if result is not None:
-            # Verify it's in a system path
             system_paths = ["/usr/bin", "/usr/local/bin", "/bin", "/sbin", "/usr/sbin"]
-            assert any(str(result).startswith(p) for p in system_paths), \
-                f"Executable {result} not in approved system path"
+            approved_candidates = [
+                Path(directory) / "ls" for directory in system_paths
+                if (Path(directory) / "ls").is_file()
+                and os.access(Path(directory) / "ls", os.X_OK)
+            ]
+            assert any(candidate.resolve(strict=True) == result for candidate in approved_candidates), \
+                f"Executable {result} was not resolved from an approved system path"
 
     def test_trusted_executable_rejects_writable_dirs(self):
         """Test that writable directories are not trusted for executable resolution."""
@@ -96,14 +100,26 @@ class TestPathInjectionProtection:
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_path_injection_malicious(self):
+    def test_path_injection_malicious(self, monkeypatch):
         """Test that malicious PATH entries don't affect trusted resolution."""
-        # The PathManager.resolve_trusted_executable doesn't use PATH at all
-        # It uses hardcoded system paths, so PATH injection is impossible
+        malicious_bin = Path(self.temp_dir) / "malicious-bin"
+        malicious_bin.mkdir()
+        malicious_ls = malicious_bin / "ls"
+        malicious_ls.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        malicious_ls.chmod(0o700)
+        monkeypatch.setenv("PATH", str(malicious_bin))
+
+        # The resolver uses fixed system directories, never this PATH entry.
         result = self.manager.resolve_trusted_executable("ls")
-        if result:
+        assert result != malicious_ls.resolve(strict=True)
+        if result is not None:
             system_paths = ["/usr/bin", "/usr/local/bin", "/bin", "/sbin", "/usr/sbin"]
-            assert any(str(result).startswith(p) for p in system_paths)
+            assert any(
+                (candidate := Path(directory) / "ls").is_file()
+                and os.access(candidate, os.X_OK)
+                and candidate.resolve(strict=True) == result
+                for directory in system_paths
+            )
 
     def test_path_injection_relative_empty(self):
         """Test that relative and empty PATH entries don't affect resolution."""
@@ -461,6 +477,7 @@ class TestArgvPreserved:
 
     def test_argv_preserved_in_execution(self, monkeypatch):
         """Test that argv is passed correctly to subprocess."""
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
         import scanner.signature_info as signature_metadata
         monkeypatch.setattr(signature_metadata, "signature_info", lambda: {"age_days": 0})
         # Create a temp directory with a valid git repo for scanning

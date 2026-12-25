@@ -65,6 +65,7 @@ def _env(home, path: str, shell: str = "/bin/bash") -> dict[str, str]:
         "PATH": path,
         "SHELL": shell,
         "LANG": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
     }
 
 
@@ -186,6 +187,7 @@ import os
 from pathlib import Path
 from src.wrapper import scanners
 from src.wrapper.approval import ApprovalManager
+from scanner import repository_security_scanner
 from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
 
 child_home = (
@@ -291,6 +293,7 @@ def _tracked_request_approval(self, **kwargs):
 
 
 ApprovalManager.request_approval = _tracked_request_approval
+repository_security_scanner._system_git_config_path = lambda: Path("/etc/gitconfig")
 """,
         encoding="utf-8",
     )

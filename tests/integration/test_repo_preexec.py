@@ -22,18 +22,32 @@ def _assessment(**values):
 
 
 def _run_main_with_fresh_signatures(args, **kwargs):
-    """Run the CLI with deterministic, fresh ClamAV signature metadata."""
+    """Run the CLI with deterministic scanner and signature fixtures."""
     main_path = Path(__file__).parents[2] / "main.py"
     argv = [str(main_path), *(str(value) for value in args)]
-    code = (
-        "import json,runpy,sys; "
-        "import scanner.signature_info as metadata; "
-        "metadata.signature_info=lambda: {'age_days': 0}; "
-        f"sys.argv=json.loads({json.dumps(json.dumps(argv))}); "
-        f"runpy.run_path({json.dumps(str(main_path))}, run_name='__main__')"
-    )
     import subprocess
-    return subprocess.run([sys.executable, "-B", "-c", code], **kwargs)
+
+    with tempfile.TemporaryDirectory(prefix="lsm-test-clamscan-") as directory:
+        fake_clamscan = Path(directory) / "clamscan"
+        fake_clamscan.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_clamscan.chmod(0o700)
+        code = (
+            "import json,runpy,sys; "
+            "import scanner.signature_info as metadata; "
+            "import scanner.repository_malware_scanner as repository_malware; "
+            "import scanner.repository_security_scanner as repository_security; "
+            "metadata.signature_info=lambda: {'age_days': 0}; "
+            "repository_security._system_git_config_path=lambda: "
+            "__import__('pathlib').Path('/etc/gitconfig'); "
+            "repository_malware._find_clamscan=lambda _root: ("
+            f"{json.dumps(str(fake_clamscan))}, None); "
+            f"sys.argv=json.loads({json.dumps(json.dumps(argv))}); "
+            f"runpy.run_path({json.dumps(str(main_path))}, run_name='__main__')"
+        )
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", **kwargs.pop("env", {})}
+        return subprocess.run(
+            [sys.executable, "-B", "-c", code], env=env, **kwargs,
+        )
 
 
 class _Terminal:
