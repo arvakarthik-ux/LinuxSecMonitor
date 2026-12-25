@@ -1,4 +1,4 @@
-"""Command-line entry point for LinuxSecMonitor Sprint 1."""
+"""Command-line entry point for LinuxSecMonitor."""
 
 from __future__ import annotations
 
@@ -15,9 +15,29 @@ from typing import Callable, TextIO, TypeVar
 
 from scanner import collect_system_info, scan_installed_packages
 from scanner.apt_hook import run_apt_preinstall_hook
+from scanner.apt_lifecycle import (
+    LifecycleError,
+    disable_apt_hook,
+    enable_apt_hook,
+    install_apt_hook,
+    integration_status,
+    uninstall_apt_hook,
+    validate_effective_hook_order,
+    validate_trusted_runtime,
+)
+from scanner.diagnostics import collect_diagnostics
+from scanner.execution_guard import (
+    open_controlling_terminal,
+    review_repository_for_execution,
+    run_reviewed_command,
+)
 from scanner.malware_scanner import MAX_PACKAGE_BYTES, MalwareAssessment, scan_deb
+from scanner.package_scanner import Package
 from scanner.repository_scanner import scan_repository
-from scanner.repository_malware_scanner import scan_repository_malware
+from scanner.repository_malware_scanner import (
+    MAX_REPORTED_SKIP_SIZE_BYTES,
+    scan_repository_malware,
+)
 from scanner.repository_security_scanner import scan_repository_security
 from scanner.vulnerability_assessment import assess_packages
 
@@ -138,7 +158,7 @@ def _render_text(result: dict[str, object]) -> str:
     assert isinstance(system, dict) and isinstance(package_scan, dict)
     packages = package_scan["packages"]
     assert isinstance(packages, list)
-    lines = ["LinuxSecMonitor — Sprint 1", "System information:"]
+    lines = ["LinuxSecMonitor", "System information:"]
     labels = {
         "operating_system": "Operating system", "distribution": "Distribution",
         "distribution_version": "Distribution version", "kernel_version": "Kernel",
@@ -302,6 +322,27 @@ def _render_malware_text(assessment: dict[str, object]) -> str:
                     f"Detection: {terminal_text(detection.get('name'), 'Unknown')} — "
                     f"{terminal_text(detection.get('path'), 'path unavailable')}"
                 )
+    script_findings = assessment.get("maintainer_script_findings")
+    if isinstance(script_findings, list) and script_findings:
+        lines.append("Maintainer-script static review (heuristic; scripts were not executed):")
+        for finding in script_findings:
+            if not isinstance(finding, dict):
+                continue
+            location = terminal_text(finding.get("path"), "path unavailable")
+            line_number = finding.get("line_number")
+            if isinstance(line_number, int) and not isinstance(line_number, bool) and line_number > 0:
+                location += f":{line_number}"
+            lines.append(
+                f"Review lead [{terminal_text(finding.get('severity'), 'unknown')}]: "
+                f"{terminal_text(finding.get('rule_id'), 'unknown')} at {location}"
+            )
+            evidence = finding.get("evidence")
+            if isinstance(evidence, str) and evidence.strip():
+                lines.append(f"  Evidence: {terminal_text(evidence)}")
+            explanation = finding.get("explanation")
+            if isinstance(explanation, str) and explanation.strip():
+                lines.append(f"  Explanation: {terminal_text(explanation)}")
+        lines.append("Review leads are heuristic and do not establish malicious behavior.")
     error = assessment.get("error")
     if isinstance(error, str) and error.strip():
         lines.append(f"Error: {terminal_text(error)}")
@@ -313,6 +354,153 @@ def _render_malware_text(assessment: dict[str, object]) -> str:
         )
     lines.append("Note: No detection does not guarantee that this package is safe.")
     return "\n".join(lines)
+
+
+def _assess_deb_vulnerability(malware_assessment: dict[str, object]) -> dict[str, object]:
+    """Assess a package against the advisory source for the current host distro."""
+    try:
+        system = collect_system_info().to_dict()
+    except Exception as exc:
+        return _deb_vulnerability_error(
+            None, None,
+            f"System distribution metadata could not be collected ({type(exc).__name__}).",
+        )
+
+    distribution = system.get("distribution")
+    release = system.get("distribution_version")
+    package_data = malware_assessment.get("package")
+    if not isinstance(package_data, dict):
+        package_data = {}
+    name = package_data.get("name")
+    version = package_data.get("version")
+    if not isinstance(name, str) or not name.strip() or not isinstance(version, str) or not version.strip():
+        return _deb_vulnerability_error(
+            distribution if isinstance(distribution, str) else None,
+            release if isinstance(release, str) else None,
+            "Package name or version metadata is unavailable; no vulnerability conclusion was made.",
+            status="requires_review",
+        )
+
+    source_name = package_data.get("source_name")
+    source_version = package_data.get("source_version")
+    package = Package(
+        name,
+        version,
+        source_name if isinstance(source_name, str) and source_name.strip() else None,
+        source_version if isinstance(source_version, str) and source_version.strip() else None,
+    )
+    try:
+        return assess_packages(
+            [package],
+            distribution if isinstance(distribution, str) else None,
+            release if isinstance(release, str) else None,
+        ).to_dict()
+    except Exception as exc:
+        return _deb_vulnerability_error(
+            distribution if isinstance(distribution, str) else None,
+            release if isinstance(release, str) else None,
+            f"Vulnerability assessment failed ({type(exc).__name__}); no conclusion was made.",
+        )
+
+
+def _deb_vulnerability_error(
+    distribution: str | None,
+    release: str | None,
+    error: str,
+    *,
+    status: str = "error",
+) -> dict[str, object]:
+    """Keep failed or unassessable package metadata explicit in JSON reports."""
+    return {
+        "assessment_status": status,
+        "distribution": distribution,
+        "release": release,
+        "source": None,
+        "error": error,
+        "summary": {
+            "total_assessed_packages": 0,
+            "status_counts": {},
+            "no_known_match_is_safe": False,
+            "no_known_match_note": (
+                "no_known_match means no matching record was found in the queried data; "
+                "it is not proof that a package is safe."
+            ),
+        },
+        "packages": [],
+        "advisory_context": {},
+    }
+
+
+def _render_deb_vulnerability_text(report: dict[str, object]) -> str:
+    """Render bounded vulnerability evidence without trusting archive metadata."""
+    def terminal_text(value: object, fallback: str = "Unavailable") -> str:
+        if not isinstance(value, str):
+            return fallback
+        return "".join(
+            character if character.isprintable()
+            else character.encode("unicode_escape").decode("ascii")
+            for character in value
+        )
+
+    lines = [
+        "Vulnerability assessment:",
+        f"  Status: {terminal_text(report.get('assessment_status'), 'error')}",
+        f"  Distribution: {terminal_text(report.get('distribution'))}",
+        f"  Release: {terminal_text(report.get('release'))}",
+        f"  Advisory source: {terminal_text(report.get('source'))}",
+    ]
+    if isinstance(report.get("error"), str) and report["error"]:
+        lines.append(f"  Error: {terminal_text(report['error'])}")
+    packages = report.get("packages")
+    if isinstance(packages, list):
+        for package in packages[:20]:
+            if not isinstance(package, dict):
+                continue
+            lines.append(
+                f"  Package: {terminal_text(package.get('package_name'))} "
+                f"{terminal_text(package.get('installed_version'))} — "
+                f"{terminal_text(package.get('assessment_status'), 'requires_review')}"
+            )
+            explanation = package.get("explanation")
+            if isinstance(explanation, str) and explanation.strip():
+                lines.append(f"    {terminal_text(explanation)}")
+            findings = package.get("findings")
+            if isinstance(findings, list):
+                for finding in findings[:20]:
+                    if not isinstance(finding, dict):
+                        continue
+                    severity = finding.get("severity")
+                    detail = f"    Advisory {terminal_text(finding.get('advisory_id'))}"
+                    if isinstance(severity, str) and severity.strip():
+                        detail += f" [{terminal_text(severity)}]"
+                    detail += f": {terminal_text(finding.get('assessment_status'))}"
+                    lines.append(detail)
+                    reference = finding.get("source_reference")
+                    if isinstance(reference, str) and reference.strip():
+                        lines.append(f"      Reference: {terminal_text(reference)}")
+    lines.append("No matching advisory is not proof that the package is safe.")
+    return "\n".join(lines)
+
+
+def _render_deb_text(assessment: dict[str, object]) -> str:
+    """Render both the malware inspection and distro-aware advisory result."""
+    rendered = _render_malware_text(assessment)
+    vulnerability = assessment.get("vulnerability_assessment")
+    if isinstance(vulnerability, dict):
+        rendered += "\n\n" + _render_deb_vulnerability_text(vulnerability)
+    return rendered
+
+
+def _deb_scan_success(assessment: dict[str, object]) -> bool:
+    """Return success only when malware and vulnerability checks are conclusive."""
+    if assessment.get("status") != "no_detection" or assessment.get("coverage_complete") is not True:
+        return False
+    vulnerability = assessment.get("vulnerability_assessment")
+    if not isinstance(vulnerability, dict):
+        return False
+    return vulnerability.get("assessment_status") in {
+        "no_known_match", "fixed", "not_affected", "mixed",
+    }
 
 
 def _render_repository_text(result: dict[str, object]) -> str:
@@ -337,6 +525,18 @@ def _render_repository_text(result: dict[str, object]) -> str:
         f"Bytes inventoried (from file metadata): {result.get('bytes_scanned', 0)}",
         "File types:",
     ]
+    skipped_details = result.get("skipped_entry_details")
+    if isinstance(skipped_details, list) and skipped_details:
+        lines.append("Skipped-entry details:")
+        for item in skipped_details:
+            if isinstance(item, dict):
+                lines.append(
+                    f"  {terminal_text(item.get('path'))}: "
+                    f"{terminal_text(item.get('reason'))}"
+                )
+        omitted = result.get("skipped_entry_details_omitted", 0)
+        if isinstance(omitted, int) and omitted > 0:
+            lines.append(f"  … and {omitted} additional skipped entries omitted")
     file_types = result.get("file_types")
     if isinstance(file_types, dict) and file_types:
         lines.extend(
@@ -395,6 +595,25 @@ def _render_repository_malware_text(assessment: dict[str, object]) -> str:
         f"  Staged files scanned: {assessment.get('files_scanned', 0)}",
         f"  Staged bytes scanned: {assessment.get('bytes_scanned', 0)}",
     ]
+    skipped_count = assessment.get("entries_skipped")
+    if isinstance(skipped_count, int) and not isinstance(skipped_count, bool):
+        lines.append(f"  Entries skipped: {skipped_count}")
+    skipped_details = assessment.get("skipped_entry_details")
+    if isinstance(skipped_details, list) and skipped_details:
+        lines.append("  Skipped-entry details:")
+        for item in skipped_details:
+            if isinstance(item, dict):
+                detail = (
+                    f"    {terminal_text(item.get('path'), 'path unavailable')}: "
+                    f"{terminal_text(item.get('reason'), 'reason unavailable')}"
+                )
+                size_bytes = item.get("size_bytes")
+                if type(size_bytes) is int and 0 <= size_bytes <= MAX_REPORTED_SKIP_SIZE_BYTES:
+                    detail += f"; observed size: {size_bytes} bytes"
+                lines.append(detail)
+        omitted = assessment.get("skipped_entry_details_omitted", 0)
+        if isinstance(omitted, int) and omitted > 0:
+            lines.append(f"    … and {omitted} additional skipped details omitted")
     detections = assessment.get("detections")
     if isinstance(detections, list) and detections:
         lines.append("  Detections:")
@@ -443,6 +662,21 @@ def _render_repository_security_text(assessment: dict[str, object]) -> str:
         f"  Generated paths included: {'yes' if assessment.get('include_generated') is True else 'no'}",
         f"  Generated paths excluded: {assessment.get('generated_paths_excluded', 0)}",
     ]
+    skipped_count = assessment.get("entries_skipped")
+    if isinstance(skipped_count, int) and not isinstance(skipped_count, bool):
+        lines.append(f"  Entries skipped: {skipped_count}")
+    skipped_details = assessment.get("skipped_entry_details")
+    if isinstance(skipped_details, list) and skipped_details:
+        lines.append("  Skipped-entry details:")
+        for item in skipped_details:
+            if isinstance(item, dict):
+                lines.append(
+                    f"    {terminal_text(item.get('path'), 'path unavailable')}: "
+                    f"{terminal_text(item.get('reason'), 'reason unavailable')}"
+                )
+        omitted = assessment.get("skipped_entry_details_omitted", 0)
+        if isinstance(omitted, int) and omitted > 0:
+            lines.append(f"    … and {omitted} additional skipped details omitted")
     findings = assessment.get("findings")
     if isinstance(findings, list) and findings:
         lines.append("  Review findings:")
@@ -458,6 +692,9 @@ def _render_repository_security_text(assessment: dict[str, object]) -> str:
                 f"{terminal_text(finding.get('rule_id'))} at "
                 f"{location}"
             )
+            context = finding.get("context")
+            if isinstance(context, str) and context.strip():
+                lines.append(f"      Context: {terminal_text(context)}")
             evidence = finding.get("evidence")
             explanation = finding.get("explanation")
             if isinstance(evidence, str) and evidence.strip():
@@ -498,6 +735,168 @@ def _output_is_inside_repository(output_path: Path, repository_path: Path) -> bo
     except (OSError, RuntimeError, ValueError):
         # If containment cannot be established, avoid a potentially mutating write.
         return True
+
+
+def _render_safe_run_text(report: dict[str, object]) -> str:
+    """Render the repository assessments and guarded-command outcome."""
+    inventory = report.get("inventory")
+    malware = report.get("malware_assessment")
+    security = report.get("repository_security_assessment")
+    sections = []
+    if isinstance(inventory, dict):
+        sections.append(_render_repository_text(inventory))
+    if isinstance(malware, dict):
+        sections.append(_render_repository_malware_text(malware))
+    if isinstance(security, dict):
+        sections.append(_render_repository_security_text(security))
+    sections.append(f"Execution review: {report.get('review_status', 'error')}")
+    sections.append(f"Command outcome: {report.get('command_status', 'not_started')}")
+    if report.get("command_returncode") is not None:
+        sections.append(f"Command exit code: {report['command_returncode']}")
+    if report.get("command_error_type"):
+        sections.append(f"Command launch error: {report['command_error_type']}")
+    limitations = report.get("limitations")
+    if isinstance(limitations, list):
+        sections.extend(f"Execution limitation: {item}" for item in limitations)
+    return "\n\n".join(sections)
+
+
+def _render_diagnostics_text(report: dict[str, object]) -> str:
+    """Render prerequisite status without exposing APT hook contents."""
+    lines = [
+        "LinuxSecMonitor read-only diagnostics",
+        f"Host status: {report.get('status', 'error')}",
+        f"Operating system: {report.get('operating_system') or 'Unavailable'}",
+        f"Distribution: {report.get('distribution') or report.get('distribution_id') or 'Unavailable'}",
+        f"Distribution version: {report.get('distribution_version') or 'Unavailable'}",
+        f"Python: {report.get('python_version', 'Unavailable')} "
+        f"({'supported' if report.get('python_supported') is True else 'unsupported'})",
+        f"Package inventory prerequisites: "
+        f"{'available' if report.get('package_inventory_ready') is True else 'incomplete'}",
+        f".deb scan prerequisites: "
+        f"{'available' if report.get('deb_scan_prerequisites_available') is True else 'incomplete'}",
+        f"APT hook prerequisites: "
+        f"{'available' if report.get('apt_hook_prerequisites_available') is True else 'incomplete'}",
+        "System tools:",
+    ]
+    commands = report.get("commands")
+    if isinstance(commands, dict):
+        for name, result in sorted(commands.items()):
+            if not isinstance(result, dict):
+                continue
+            if result.get("available") is not True:
+                status = "missing"
+            elif result.get("version"):
+                status = str(result["version"])
+            else:
+                status = f"check {result.get('check', 'unavailable')}"
+            lines.append(f"  {name}: {status}")
+    pre_install = report.get("apt_pre_install_hook_count")
+    pre_invoke = report.get("apt_pre_invoke_hook_count")
+    if pre_install is None or pre_invoke is None:
+        lines.append("Configured APT hook counts: unavailable")
+    else:
+        lines.append(f"Configured APT Pre-Install-Pkgs hooks: {pre_install}")
+        lines.append(f"Configured APT Pre-Invoke hooks: {pre_invoke}")
+    registration = report.get("apt_hook_registration")
+    if isinstance(registration, dict):
+        lines.append(f"LinuxSecMonitor APT hook registration: {registration.get('status', 'unknown')}")
+        lines.append(f"Effective APT hook order: {registration.get('effective_order', 'unknown')}")
+        protocol = registration.get("protocol_version")
+        lines.append(f"APT hook protocol version: {protocol if protocol is not None else 'unverified'}")
+    allowlist = report.get("allowlist")
+    if isinstance(allowlist, dict):
+        lines.append(
+            f"Hash allowlist: {allowlist.get('status', 'unknown')} "
+            f"({allowlist.get('entry_count', 'unknown')} entries)"
+        )
+        if allowlist.get("error"):
+            lines.append(
+                f"Allowlist diagnostic: {allowlist.get('message') or allowlist['error']}"
+            )
+    wrappers = report.get("wrapper_integration")
+    if isinstance(wrappers, dict):
+        lines.append(
+            f"Git wrapper: {wrappers.get('git_shim', wrappers.get('status', 'unknown'))}"
+        )
+        lines.append(f"GitHub CLI wrapper: {wrappers.get('gh_shim', 'unknown')}")
+        lines.append(
+            f"Wrapper shell configuration: "
+            f"{'present' if wrappers.get('shell_rc_configured') is True else 'missing or unavailable'}"
+        )
+        if wrappers.get("message"):
+            lines.append(f"Wrapper diagnostic: {wrappers['message']}")
+    timer = report.get("signature_timer")
+    if isinstance(timer, dict):
+        lines.append(f"Signature update service and timer: {timer.get('status', 'unknown')}")
+        for name in ("service", "timer"):
+            unit = timer.get(name)
+            if isinstance(unit, dict):
+                lines.append(
+                    f"  {name}: load={unit.get('load_state', 'unknown')}, "
+                    f"active={unit.get('active_state', 'unknown')}, "
+                    f"enabled={unit.get('unit_file_state', 'unknown')}"
+                )
+    limitations = report.get("limitations")
+    if isinstance(limitations, list):
+        lines.extend(f"Limitation: {item}" for item in limitations)
+    lines.append("No configuration was changed.")
+    return "\n".join(lines)
+
+
+def _run_safe_repository_command(
+    repository: Path,
+    command: list[str],
+    *,
+    json_output: bool,
+    output_path: Path | None,
+    include_generated: bool,
+    stdout: TextIO,
+) -> int:
+    """Review a repository, require a TTY decision, then run a command."""
+    report = review_repository_for_execution(
+        repository, include_generated=include_generated,
+    )
+    preview = _render_safe_run_text(report) + "\n"
+    # The user must see the complete assessments before the prompt. Keep JSON
+    # output parseable by sending that human preview to stderr.
+    preview_stream = sys.stderr if json_output else stdout
+    preview_stream.write(preview)
+    preview_stream.flush()
+
+    # Always call run_reviewed_command so it updates the report with the
+    # correct command_status (blocked_incomplete, blocked_detection, cancelled, etc.)
+    approval_terminal = open_controlling_terminal()
+    try:
+        if approval_terminal is None:
+            command_exit = run_reviewed_command(
+                report, repository, command, json_output=json_output,
+            )
+        else:
+            command_exit = run_reviewed_command(
+                report, repository, command, terminal=approval_terminal,
+                json_output=json_output,
+            )
+    finally:
+        if approval_terminal is not None:
+            try:
+                approval_terminal.close()
+            except OSError:
+                pass
+
+    if json_output:
+        rendered = json.dumps(report, indent=2) + "\n"
+        if output_path is not None:
+            try:
+                output_path.write_text(rendered, encoding="utf-8")
+            except OSError as exc:
+                print(f"Could not write JSON output: {exc}", file=sys.stderr)
+                return 2
+        else:
+            stdout.write(rendered)
+    else:
+        stdout.write(f"Final command outcome: {report.get('command_status')}\n")
+    return command_exit
 
 
 def _validated_deb_path(package_path: Path) -> tuple[Path | None, str | None]:
@@ -595,7 +994,7 @@ def _preinstall_temp_parent() -> str | None:
 
 def _render_preinstall_report(assessment: dict[str, object]) -> str:
     """Render the scan result shown before the installation confirmation."""
-    rendered = _render_malware_text(assessment)
+    rendered = _render_deb_text(assessment)
     if assessment.get("status") == "no_detection":
         rendered += (
             "\nNo known malware detection was found. This does not guarantee safety."
@@ -768,6 +1167,7 @@ def _run_preinstall_snapshot(
 ) -> tuple[dict[str, object], dict[str, object], int]:
     """Assess and, after approval, install the same private package snapshot."""
     assessment = scan_deb(package_path).to_dict()
+    assessment["vulnerability_assessment"] = _assess_deb_vulnerability(assessment)
     preview = _render_preinstall_report(assessment) + "\n"
     # In JSON mode, keep stdout reserved for the final machine-readable result.
     report_stream = sys.stderr if json_output else stdout
@@ -967,8 +1367,178 @@ def _finish_preinstall_report(
     return exit_code
 
 
+def _run_review_repository(
+    repository: Path,
+    *,
+    json_output: bool,
+    output_path: Path | None,
+    include_generated: bool,
+    stdout: TextIO,
+) -> int:
+    """Review a repository and report findings without gating execution."""
+    result = scan_repository(repository).to_dict()
+    assessment = scan_repository_malware(repository).to_dict()
+    security_assessment = scan_repository_security(
+        repository, include_generated=include_generated,
+    ).to_dict()
+    result["malware_assessment"] = assessment
+    result["repository_security_assessment"] = security_assessment
+    rendered = (
+        json.dumps(result, indent=2) + "\n"
+        if json_output else (
+            _render_repository_text(result) + "\n"
+            + _render_repository_malware_text(assessment) + "\n"
+            + _render_repository_security_text(security_assessment) + "\n"
+        )
+    )
+    if output_path:
+        try:
+            output_path.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            print(f"Could not write JSON output: {exc}", file=sys.stderr)
+            return 2
+    else:
+        stdout.write(rendered)
+    return 0 if (
+        result.get("coverage_complete") is True
+        and assessment.get("status") == "no_detection"
+        and assessment.get("coverage_complete") is True
+        and security_assessment.get("status") == "completed"
+        and security_assessment.get("coverage_complete") is True
+        and not security_assessment.get("findings")
+    ) else 1
+
+
+def _render_wrapper_status_text(report: dict) -> str:
+    """Render every status field as plain text (field coverage for the CLI)."""
+    precedence = report.get("path_precedence") or {}
+    git_info = report.get("git_resolution") or {}
+    lines = [
+        f"Shell: {report.get('shell')}",
+        f"Wrapper directory: {report.get('wrapper_dir')} "
+        + ("(exists)" if report.get("wrapper_dir_exists") else "(missing)"),
+        f"Shim status: {report.get('shim_status')}",
+        f"Shell RC file: {report.get('rc_file')}",
+        "Shell RC marker: "
+        + ("present" if report.get("rc_configured") else "absent")
+        + (
+            f" (error: {report['rc_error']})"
+            if report.get("rc_error") else ""
+        ),
+    ]
+    for entry in report.get("wrappers", []):
+        lines.append(
+            f"  {entry.get('command')}: shim={entry.get('shim_path')} "
+            f"[{entry.get('shim_state')}] link={entry.get('path_link')} "
+            + ("[present]" if entry.get("path_link_present") else "[missing]")
+        )
+    lines.extend([
+        "PATH precedence: "
+        f"index={precedence.get('index')} "
+        f"in_path={precedence.get('in_path')} "
+        f"ahead_of_system_dirs={precedence.get('ahead_of_system_dirs')}",
+        "git resolution: "
+        f"{git_info.get('path')} "
+        f"(via wrapper: {'yes' if git_info.get('via_wrapper') else 'no'})",
+        f"Installed wrappers: {report.get('installed_wrappers')}",
+        f"Missing wrappers: {report.get('missing_wrappers')}",
+        f"Total commands: {report.get('total_commands')}",
+    ])
+    if report.get("recovery"):
+        lines.append(f"Recovery: {report['recovery']}")
+    return "\n".join(lines)
+
+
+def _run_wrapper_integration(action: str, *, json_output: bool, stdout: TextIO) -> int:
+    """Install, inspect, or remove the user-scoped LinuxSecMonitor wrapper.
+
+    The wrapper package is imported lazily so a missing or broken
+    installation fails closed with a recovery hint instead of a traceback.
+    """
+    try:
+        from src.wrapper.config import WrapperConfig
+        from src.wrapper.install import WrapperInstaller
+    except Exception as exc:
+        print(
+            f"Wrapper integration {action} failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        print(
+            "The LinuxSecMonitor wrapper package is missing or broken; "
+            "no changes were made.",
+            file=sys.stderr,
+        )
+        print(
+            "Recovery: reinstall with 'python -m pip install linuxsecmonitor' "
+            "or remove the shims with "
+            "'linuxsecmonitor --wrapper-integration uninstall'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    installer = WrapperInstaller(WrapperConfig())
+
+    if action == "status":
+        try:
+            report = installer.status()
+        except Exception as exc:
+            print(f"Wrapper integration status failed: {exc}", file=sys.stderr)
+            return 1
+        stdout.write(
+            json.dumps(report, indent=2) + "\n" if json_output
+            else _render_wrapper_status_text(report) + "\n"
+        )
+        return 0
+
+    try:
+        result = installer.install() if action == "install" else installer.uninstall()
+    except Exception as exc:
+        print(f"Wrapper integration {action} failed: {exc}", file=sys.stderr)
+        return 1
+
+    if json_output:
+        payload = {
+            "action": action,
+            "success": result.success,
+            "message": result.message,
+            "errors": result.errors,
+            "modified_files": [str(path) for path in result.modified_files],
+            "backed_up_files": [str(path) for path in result.backed_up_files],
+            "retained_files": [str(path) for path in result.retained_files],
+        }
+        stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        lines = [
+            f"Wrapper {action}: {'succeeded' if result.success else 'failed'}",
+            result.message,
+        ]
+        lines.extend(f"Error: {error}" for error in result.errors)
+        lines.extend(
+            f"Left in place: {path}" for path in result.retained_files
+        )
+        lines.extend(
+            f"Modified: {path}" for path in result.modified_files
+        )
+        stdout.write("\n".join(lines) + "\n")
+    return 0 if result.success else 1
+
+
 def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
     """Run the CLI and return a process exit status."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:2] == ["allowlist", "add"]:
+        allowlist_parser = argparse.ArgumentParser(prog="linuxsecmonitor allowlist add")
+        allowlist_parser.add_argument("hash")
+        allowlist_parser.add_argument("--reason", required=True)
+        allowlist_args = allowlist_parser.parse_args(raw_argv[2:])
+        try:
+            from scanner.allowlist import AllowlistError, add_hash
+            add_hash(allowlist_args.hash, allowlist_args.reason)
+        except Exception as exc:
+            print(f"Allowlist update failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print("Allowlist entry added. Confirmed malware detections remain blocked.", file=stdout)
+        return 0
     parser = argparse.ArgumentParser(description="Collect basic Linux system and package inventory data.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON instead of a text report.")
     parser.add_argument("-o", "--output", type=Path, help="Write JSON to this file (requires --json).")
@@ -978,7 +1548,7 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
     )
     parser.add_argument(
         "--scan-deb", type=Path, metavar="PACKAGE.deb",
-        help="Inspect and scan a downloaded Debian package without installing it.",
+        help="Inspect a downloaded Debian package for malware and supported OSV advisories without installing it.",
     )
     parser.add_argument(
         "--preinstall-deb", type=Path, metavar="PACKAGE.deb",
@@ -993,20 +1563,64 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
         help="Inventory a repository, scan staged files with ClamAV, and run bounded static checks.",
     )
     parser.add_argument(
+        "--review-repository", type=Path, metavar="REPOSITORY",
+        help="Review a repository (inventory, malware scan, static security) and report findings without gating execution.",
+    )
+    parser.add_argument(
+        "--safe-run", type=Path, metavar="REPOSITORY",
+        help="Review a repository and require interactive approval before a command after --.",
+    )
+    parser.add_argument(
+        "--doctor", action="store_true",
+        help="Check platform and tool prerequisites without changing configuration.",
+    )
+    parser.add_argument(
+        "--apt-integration",
+        choices=("status", "install", "enable", "disable", "uninstall"),
+        metavar="ACTION",
+        help=("Show or manage LinuxSecMonitor's dedicated APT hook. System-changing "
+              "actions require root; inspect the target paths before use."),
+    )
+    parser.add_argument(
+        "--wrapper-integration",
+        choices=("status", "install", "uninstall"),
+        metavar="ACTION",
+        help=("Show or manage the user-scoped LinuxSecMonitor command wrapper "
+              "(supported shells: bash, zsh, fish; no root required). If the "
+              "installed package is missing or broken, recover with "
+              "'python -m pip install linuxsecmonitor' or remove the shims "
+              "with 'linuxsecmonitor --wrapper-integration uninstall'."),
+    )
+    parser.add_argument(
+        "command_args", nargs=argparse.REMAINDER,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--include-generated", action="store_true",
         help="Include Python bytecode and common cache directories in repository static review.",
     )
     args = parser.parse_args(argv)
     if args.output and not args.json:
         parser.error("--output requires --json")
-    if args.include_generated and not args.scan_repo:
-        parser.error("--include-generated requires --scan-repo")
+    if args.apt_integration and (args.output or args.diagnostics):
+        parser.error("--apt-integration supports standard output only; --output and --diagnostics are not applicable")
+    if args.wrapper_integration and (args.output or args.diagnostics):
+        parser.error("--wrapper-integration supports standard output only; --output and --diagnostics are not applicable")
+    if args.include_generated and not (args.scan_repo or args.review_repository or args.safe_run):
+        parser.error("--include-generated requires --scan-repo, --review-repository, or --safe-run")
+    if args.command_args and not args.safe_run:
+        parser.error("a command after -- requires --safe-run")
+    safe_command = args.command_args
+    if safe_command and safe_command[0] == "--":
+        safe_command = safe_command[1:]
     selected_modes = sum(bool(mode) for mode in (
-        args.scan_deb, args.preinstall_deb, args.apt_preinstall_hook, args.scan_repo,
+        args.scan_deb, args.preinstall_deb, args.apt_preinstall_hook,
+        args.scan_repo, args.review_repository, args.safe_run, args.doctor,
+        args.apt_integration, args.wrapper_integration,
     ))
     if selected_modes > 1:
         parser.error(
-            "--scan-deb, --preinstall-deb, --apt-preinstall-hook, and --scan-repo "
+            "--scan-deb, --preinstall-deb, --apt-preinstall-hook, --scan-repo, --review-repository, --safe-run, --doctor, --apt-integration, and --wrapper-integration "
             "cannot be used together"
         )
     if args.apt_preinstall_hook and (args.json or args.output or args.diagnostics):
@@ -1014,9 +1628,118 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
 
     if args.apt_preinstall_hook:
         return run_apt_preinstall_hook()
+    if args.review_repository:
+        if args.output and _output_is_inside_repository(args.output, args.review_repository):
+            print("Could not write JSON output inside the repository being scanned.", file=sys.stderr)
+            return 2
+        return _run_review_repository(
+            args.review_repository,
+            json_output=args.json,
+            output_path=args.output,
+            include_generated=args.include_generated,
+            stdout=stdout,
+        )
+    if args.apt_integration:
+        try:
+            paths = {"apt_conf_dir": Path("/etc/apt/apt.conf.d"),
+                     "state_dir": Path("/var/lib/linuxsecmonitor")}
+            if args.apt_integration == "status":
+                result = integration_status(**paths)
+                if result.get("status") == "enabled":
+                    runtime = result.get("python")
+                    try:
+                        if not isinstance(runtime, str):
+                            raise LifecycleError("Lifecycle receipt has no interpreter path")
+                        validate_effective_hook_order(runtime)
+                    except LifecycleError as exc:
+                        result["status"] = "conflict"
+                        result["effective_order_error"] = str(exc)
+            else:
+                if not _is_effective_root():
+                    raise LifecycleError(
+                        f"{args.apt_integration} requires effective root privileges; "
+                        "no system configuration was changed"
+                    )
+                if args.apt_integration == "install":
+                    trusted_modules = (
+                        Path(__file__),
+                        Path(__file__).parent / "scanner" / "apt_hook.py",
+                        Path(__file__).parent / "scanner" / "malware_scanner.py",
+                    )
+                    validate_trusted_runtime(sys.executable, trusted_modules)
+                    result = install_apt_hook(
+                        **paths, python=sys.executable, module_paths=trusted_modules,
+                        effective_order_check=validate_effective_hook_order,
+                    )
+                elif args.apt_integration == "enable":
+                    trusted_modules = (
+                        Path(__file__),
+                        Path(__file__).parent / "scanner" / "apt_hook.py",
+                        Path(__file__).parent / "scanner" / "malware_scanner.py",
+                    )
+                    result = enable_apt_hook(
+                        **paths, module_paths=trusted_modules,
+                        effective_order_check=validate_effective_hook_order,
+                    )
+                elif args.apt_integration == "disable":
+                    result = disable_apt_hook(**paths)
+                else:
+                    result = uninstall_apt_hook(**paths)
+        except (LifecycleError, OSError) as exc:
+            print(f"APT integration {args.apt_integration} failed: {exc}", file=sys.stderr)
+            return 1
+        stdout.write(json.dumps(result, indent=2) + "\n" if args.json
+                     else f"APT integration: {result['status']}\n"
+                          f"Hook: {result['hook_path']}\n"
+                          f"State: {result['state_path']}\n")
+        return 0 if result["status"] in {"enabled", "disabled", "not_installed"} else 1
+    if args.wrapper_integration:
+        return _run_wrapper_integration(
+            args.wrapper_integration, json_output=args.json, stdout=stdout,
+        )
+    if args.doctor:
+        result = collect_diagnostics()
+        rendered = (
+            json.dumps(result, indent=2) + "\n"
+            if args.json else _render_diagnostics_text(result) + "\n"
+        )
+        if args.output:
+            try:
+                args.output.write_text(rendered, encoding="utf-8")
+            except OSError as exc:
+                print(f"Could not write JSON output: {exc}", file=sys.stderr)
+                return 2
+        else:
+            stdout.write(rendered)
+        return 0 if (
+            result.get("status") == "supported_host"
+            and result.get("python_supported") is True
+            and result.get("package_inventory_ready") is True
+            and result.get("deb_scan_prerequisites_available") is True
+            and (result.get("allowlist") or {}).get("status") != "error"
+            and (result.get("apt_hook_registration") or {}).get("status") not in {"conflict", "error"}
+            and (result.get("wrapper_integration") or {}).get("status") not in {
+                "partial_or_broken", "error",
+            }
+            and (result.get("signature_timer") or {}).get("status") != "error"
+        ) else 1
     if args.scan_repo and args.output and _output_is_inside_repository(args.output, args.scan_repo):
         print("Could not write JSON output inside the repository being scanned.", file=sys.stderr)
         return 2
+    if args.safe_run:
+        if not safe_command:
+            parser.error("--safe-run requires a command after --")
+        if args.output and _output_is_inside_repository(args.output, args.safe_run):
+            print("Could not write JSON output inside the repository being scanned.", file=sys.stderr)
+            return 2
+        return _run_safe_repository_command(
+            args.safe_run,
+            safe_command,
+            json_output=args.json,
+            output_path=args.output,
+            include_generated=args.include_generated,
+            stdout=stdout,
+        )
 
     if args.preinstall_deb:
         return _run_preinstall_deb(
@@ -1060,11 +1783,18 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
         ) else 1
 
     if args.scan_deb:
-        assessment = scan_deb(args.scan_deb).to_dict()
+        diagnostic = None
+        if args.diagnostics:
+            diagnostic = lambda message: print(f"[diagnostic] {message}", file=sys.stderr)
+        assessment = (
+            scan_deb(args.scan_deb, diagnostic=diagnostic)
+            if diagnostic is not None else scan_deb(args.scan_deb)
+        ).to_dict()
+        assessment["vulnerability_assessment"] = _assess_deb_vulnerability(assessment)
         if args.json:
             rendered = json.dumps(assessment, indent=2) + "\n"
         else:
-            rendered = _render_malware_text(assessment) + "\n"
+            rendered = _render_deb_text(assessment) + "\n"
         if args.output:
             try:
                 args.output.write_text(rendered, encoding="utf-8")
@@ -1073,7 +1803,7 @@ def main(argv: list[str] | None = None, stdout: TextIO = sys.stdout) -> int:
                 return 2
         else:
             stdout.write(rendered)
-        return 0 if assessment["status"] == "no_detection" else 1
+        return 0 if _deb_scan_success(assessment) else 1
 
     diagnostic = None
     if args.diagnostics:

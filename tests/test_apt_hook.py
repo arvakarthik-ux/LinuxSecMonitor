@@ -12,7 +12,22 @@ from types import SimpleNamespace
 import pytest
 
 from scanner import apt_hook
-from scanner.malware_scanner import MalwareAssessment, MalwareDetection, MAX_PACKAGE_BYTES
+from scanner.review import ReviewDecision
+
+
+@pytest.fixture(autouse=True)
+def _stub_hash_and_shared_menu_for_transaction_unit_tests(monkeypatch):
+    monkeypatch.setattr(apt_hook, "_sha256_verified", lambda path, identity: "sha256:" + "a" * 64)
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision(
+            "continue" if kwargs.get("terminal") is not None else "blocked",
+            None if kwargs.get("terminal") is not None else "interactive terminal unavailable",
+        ),
+    )
+from scanner.malware_scanner import (
+    MalwareAssessment, MalwareDetection, MaintainerScriptFinding, MAX_PACKAGE_BYTES,
+)
 
 
 def _install_record(path: str, name: str = "demo") -> str:
@@ -23,7 +38,10 @@ def _protocol(*actions: str, config: str = "APT::Architecture=amd64") -> bytes:
     return ("VERSION 3\n" + config + "\n\n" + "\n".join(actions) + "\n").encode()
 
 
-def _assessment(status: str = "no_detection", *, complete: bool | None = None) -> MalwareAssessment:
+def _assessment(
+    status: str = "no_detection", *, complete: bool | None = None,
+    script_findings=None,
+) -> MalwareAssessment:
     if complete is None:
         complete = status in {"detected", "no_detection"}
     return MalwareAssessment(
@@ -31,7 +49,7 @@ def _assessment(status: str = "no_detection", *, complete: bool | None = None) -
         scanner="mock ClamAV",
         package={
             "name": "demo", "version": "1", "architecture": "amd64",
-            "multi_arch": "no",
+            "multi_arch": "no", "source_name": "demo", "source_version": "1",
         },
         detections=(
             [MalwareDetection("Test.Signature", "payload/bin/demo")]
@@ -40,7 +58,25 @@ def _assessment(status: str = "no_detection", *, complete: bool | None = None) -
         error="mock provider error" if status == "error" else None,
         limitations=[] if complete else ["mock incomplete coverage"],
         coverage_complete=complete,
+        maintainer_script_findings=script_findings or [],
     )
+
+
+@pytest.fixture(autouse=True)
+def _avoid_live_apt_vulnerability_queries(monkeypatch):
+    """Keep hook unit tests offline and leave provider behavior to explicit cases."""
+    def unsupported(packages, distribution, release):
+        return SimpleNamespace(to_dict=lambda: {
+            "assessment_status": "unsupported",
+            "distribution": distribution,
+            "release": release,
+            "source": None,
+            "error": "Synthetic unit-test provider reports unsupported.",
+            "packages": [],
+            "advisory_context": {},
+        })
+
+    monkeypatch.setattr(apt_hook, "assess_packages", unsupported)
 
 
 class _Terminal:
@@ -57,6 +93,41 @@ class _Terminal:
 
     def readline(self) -> str:
         return self.answer
+
+
+class _BinaryTerminal:
+    """Binary unbuffered terminal double for testing non-seekable I/O."""
+    def __init__(self, answer: bytes):
+        self.answer = answer
+        self.output = b""
+        self._closed = False
+
+    def write(self, value: bytes) -> int:
+        self.output += value
+        return len(value)
+
+    def flush(self) -> None:
+        return None
+
+    def readline(self) -> bytes:
+        return self.answer
+
+    def close(self) -> None:
+        self._closed = True
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def mode(self) -> str:
+        return "r+b"
+
+
+class _SelectableBinaryTerminal(_BinaryTerminal):
+    """Binary terminal with a selectable file descriptor for timeout testing."""
+    def fileno(self) -> int:
+        return 42
 
 
 def _install_path_validation(monkeypatch, *, changed=False):
@@ -78,9 +149,13 @@ def _install_path_validation(monkeypatch, *, changed=False):
     monkeypatch.setattr(apt_hook, "_identity_at_path", current_identity)
 
 
-def _run(monkeypatch, actions, *, statuses=None, answer=None, changed=False, info_fd=None):
+def _run(
+    monkeypatch, actions, *, statuses=None, answer=None, changed=False,
+    info_fd=None, script_findings_by_name=None,
+):
     _install_path_validation(monkeypatch, changed=changed)
     statuses = statuses or {}
+    script_findings_by_name = script_findings_by_name or {}
     scanned = []
     transaction = apt_hook.parse_pre_install_v3(_protocol(*actions))
     actions_by_filename = {
@@ -91,13 +166,18 @@ def _run(monkeypatch, actions, *, statuses=None, answer=None, changed=False, inf
 
     def scanner(path):
         scanned.append(path)
-        result = _assessment(statuses.get(path.name, "no_detection"))
+        result = _assessment(
+            statuses.get(path.name, "no_detection"),
+            script_findings=script_findings_by_name.get(path.name),
+        )
         action = actions_by_filename[path.name]
         result.package = {
             "name": action.package_name,
             "version": action.target_version or "1",
             "architecture": action.target_architecture or "amd64",
             "multi_arch": "no" if action.target_multiarch == "none" else action.target_multiarch,
+            "source_name": action.package_name,
+            "source_version": action.target_version or "1",
         }
         return result
 
@@ -176,27 +256,411 @@ def test_parse_accepts_configuration_and_removal_records_but_no_install_archives
     assert [item.action for item in transaction.actions] == ["**CONFIGURE**", "**REMOVE**"]
 
 
-def test_clean_transaction_scans_every_archive_and_continues_without_prompt(monkeypatch):
+def test_clean_transaction_scans_every_archive_but_cancels_without_terminal(monkeypatch):
     code, output, scanned = _run(
         monkeypatch,
         [_install_record("/cache/first package.deb"), _install_record("/cache/second.deb", "other")],
     )
-    assert code == 0
+    assert code == 1
     assert [path.name for path in scanned] == ["first package.deb", "second.deb"]
     assert output.count("Status: no_detection") == 2
     assert "protocol version 3 accepted" in output
+    assert "Planned package: demo — target 1 amd64; archive inspection required" in output
+    assert "Planned package: other — target 1 amd64; archive inspection required" in output
     assert "does not guarantee" in output
+    assert "no controlling terminal" in output
 
 
-def test_detection_requires_exact_terminal_approval(monkeypatch):
+def test_headless_policy_allows_only_matching_complete_clean_archives(monkeypatch, tmp_path):
+    from scanner.policy import HeadlessPolicy
+
+    monkeypatch.setattr(
+        apt_hook, "load_policy",
+        lambda _path: HeadlessPolicy(
+            auto_allow_hashes=frozenset({"sha256:" + "a" * 64}), configured=True,
+        ),
+    )
+    code, output, scanned = _run(
+        monkeypatch, [_install_record("/cache/headless.deb")],
+    )
+    assert code == 0
+    assert len(scanned) == 1
+    assert '"status": "approved"' in output
+
+
+def test_apt_package_cache_reuses_complete_scan_for_exact_hash(monkeypatch, tmp_path):
+    from scanner.content_cache import ContentScanCache
+
+    _install_path_validation(monkeypatch)
+    cache_dir = tmp_path / "shared-cache"
+    cache_dir.mkdir()
+    cache_dir.chmod(0o1777)
+    monkeypatch.setattr(
+        apt_hook, "ContentScanCache",
+        lambda path: ContentScanCache(path, require_root_owned=False),
+    )
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    calls = []
+
+    def scanner(_path):
+        calls.append(True)
+        return _assessment()
+
+    first = StringIO()
+    second = StringIO()
+    for output in (first, second):
+        assert apt_hook.run_apt_preinstall_hook(
+            stream=BytesIO(_protocol(_install_record("/cache/cacheable.deb"))),
+            terminal=None,
+            scanner=scanner,
+            output=output,
+            cache_dir=cache_dir,
+        ) == 1  # no TTY or headless approval policy
+    assert len(calls) == 1, first.getvalue()
+    assert "cache_hits=0" in first.getvalue()
+    assert "cache_hits=1" in second.getvalue()
+
+
+def test_clean_transaction_requires_exact_terminal_approval(monkeypatch):
+    code, output, scanned = _run(
+        monkeypatch,
+        [_install_record("/cache/clean.deb")],
+        answer="INSTALL\n",
+    )
+    assert code == 0
+    assert [path.name for path in scanned] == ["clean.deb"]
+    assert "no known detection" in output
+    assert "Explicit INSTALL approval received" in output
+
+
+def test_shared_apt_menu_contains_aggregate_stats_and_signature_freshness(
+    monkeypatch,
+):
+    captured = {}
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: captured.update(kwargs) or ReviewDecision("continue"),
+    )
+    monkeypatch.setattr(
+        "scanner.signature_info.signature_info",
+        lambda: {
+            "signature_version": "123",
+            "signature_date": "2025-01-01",
+            "engine_version": "ClamAV test",
+            "age_days": 600,
+        },
+    )
+    code, _output, _scanned = _run(
+        monkeypatch,
+        [_install_record("/cache/clean.deb")],
+        answer="INSTALL\n",
+    )
+    assert code == 0
+    report = captured["report"]
+    assert "LinuxSecMonitor security review" in report
+    assert "Operation: APT install" in report
+    assert "Packages discovered: 1" in report
+    assert "Packages scanned: 1" in report
+    assert "Packages skipped or incomplete: 0" in report
+    assert "Malware detections: 0" in report
+    assert "Signature version: 123" in report
+    assert "Signature date: 2025-01-01" in report
+    assert "Engine version: ClamAV test" in report
+    assert "600 days old (over seven days)" in report
+
+
+def test_vulnerability_assessment_aggregates_all_archives_before_approval(monkeypatch):
+    queries = []
+
+    def assess(packages, distribution, release):
+        queries.append((packages, distribution, release))
+        return SimpleNamespace(to_dict=lambda: {
+            "assessment_status": "no_known_match",
+            "distribution": distribution,
+            "release": release,
+            "source": "test assessor",
+            "error": None,
+            "packages": [
+                {
+                    "package_name": item.name,
+                    "installed_version": item.version,
+                    "assessment_status": "no_known_match",
+                    "explanation": "Synthetic no-match test result.",
+                    "findings": [],
+                }
+                for item in packages
+            ],
+            "advisory_context": {},
+        })
+
+    monkeypatch.setattr(apt_hook, "assess_packages", assess)
+    code, output, scanned = _run(
+        monkeypatch,
+        [
+            _install_record("/cache/first.deb", "first"),
+            _install_record("/cache/second.deb", "second"),
+        ],
+        answer="INSTALL\n",
+    )
+
+    assert code == 0
+    assert [path.name for path in scanned] == ["first.deb", "second.deb"]
+    assert len(queries) == 1
+    packages, _, _ = queries[0]
+    assert [(item.name, item.version, item.source_name, item.source_version)
+            for item in packages] == [
+        ("first", "1", "first", "1"),
+        ("second", "1", "second", "1"),
+    ]
+    assert "Transaction vulnerability assessment:" in output
+    assert output.count("Assessment: Synthetic no-match test result.") == 2
+    assert "Explicit INSTALL approval received" in output
+
+
+@pytest.mark.parametrize("status", ["error", "requires_review"])
+def test_vulnerability_assessment_gap_blocks_before_prompt(monkeypatch, status):
+    monkeypatch.setattr(
+        apt_hook,
+        "assess_packages",
+        lambda packages, distribution, release: SimpleNamespace(to_dict=lambda: {
+            "assessment_status": status,
+            "distribution": distribution,
+            "release": release,
+            "source": None,
+            "error": f"Synthetic {status} state.",
+            "packages": [],
+            "advisory_context": {},
+        }),
+    )
+    monkeypatch.setattr(
+        apt_hook,
+        "_prompt_for_detection",
+        lambda terminal=None: pytest.fail("incomplete vulnerability evidence must block before prompt"),
+    )
+
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/review.deb")], answer="INSTALL\n",
+    )
+
+    assert code == 1
+    assert f"Status: {status}" in output
+    assert "vulnerability assessment failed or requires review" in output
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_code"),
+    [(None, 1), ("install\n", 1), ("INSTALL \n", 1), ("INSTALL\n", 0)],
+)
+def test_maintainer_script_review_lead_requires_exact_approval(
+    monkeypatch, answer, expected_code,
+):
+    finding = MaintainerScriptFinding(
+        rule_id="download-piped-to-shell",
+        severity="high",
+        path="control/postinst",
+        line_number=4,
+        evidence="A selected risky-command pattern matched; command text is omitted.",
+        explanation="Inspect this package script.",
+    )
+    code, output, scanned = _run(
+        monkeypatch,
+        [_install_record("/cache/review.deb")],
+        answer=answer,
+        script_findings_by_name={"review.deb": [finding]},
+    )
+
+    assert code == expected_code
+    assert [path.name for path in scanned] == ["review.deb"]
+    assert "Status: no_detection" in output
+    assert "Coverage complete: yes" in output
+    assert "Coverage complete: yes" in output
+    assert "Maintainer-script static review (heuristic" in output
+    assert "download-piped-to-shell" in output
+    assert "not confirmed malware detections" in output
+    if expected_code == 1:
+        assert "transaction blocked" in output
+    else:
+        assert "Explicit INSTALL approval" in output
+
+
+def test_allowlisted_apt_archive_suppresses_heuristic_only_after_complete_clean_scan(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="download-piped-to-shell", severity="high",
+        path="control/postinst", line_number=4,
+        evidence="A selected risky-command pattern matched; command text is omitted.",
+        explanation="Inspect this package script.",
+    )
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda: frozenset({"sha256:" + "b" * 64}),
+    )
+    monkeypatch.setattr(
+        apt_hook, "_sha256_verified",
+        lambda path, identity: "sha256:" + "b" * 64,
+    )
+
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/review.deb")], answer="INSTALL\n",
+        script_findings_by_name={"review.deb": [finding]},
+    )
+
+    assert code == 0
+    assert "✓ Previously reviewed (hash: bbbbbbbbbbbb...)" in output
+    assert "download-piped-to-shell" not in output
+    assert "Explicit INSTALL approval" in output
+
+
+def test_apt_allowlist_never_suppresses_confirmed_malware(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda: frozenset({"sha256:" + "a" * 64}),
+    )
+
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/detected.deb")],
+        statuses={"detected.deb": "detected"}, answer="INSTALL\n",
+        script_findings_by_name={"detected.deb": [finding]},
+    )
+
+    assert code == 1
+    assert "CONFIRMED MALWARE" in output
+    assert "heuristic-review" in output
+    assert "Previously reviewed (hash:" not in output
+    assert "CONTINUE is disabled" in output
+
+
+def test_apt_allowlist_never_suppresses_incomplete_heuristic_scan(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.allowlist.load_hashes",
+        lambda: frozenset({"sha256:" + "a" * 64}),
+    )
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/incomplete-review.deb")],
+        statuses={"incomplete-review.deb": "incomplete"},
+        script_findings_by_name={"incomplete-review.deb": [finding]},
+    )
+    assert code == 1
+    assert "heuristic-review" in output
+    assert "Previously reviewed (hash:" not in output
+    assert "incomplete coverage" in output
+
+
+def test_apt_remember_request_prints_command_only_after_install_approval(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision("continue", remember=True),
+    )
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/remind-me.deb")], answer="INSTALL\n",
+        script_findings_by_name={"remind-me.deb": [finding]},
+    )
+    assert code == 0
+    assert "To remember this review" in output
+    assert "sudo linuxsecmonitor allowlist add sha256:" in output
+
+
+def test_apt_remember_request_is_not_emitted_when_install_is_cancelled(monkeypatch):
+    finding = MaintainerScriptFinding(
+        rule_id="heuristic-review", severity="high", path="control/postinst",
+        line_number=1, evidence="review lead", explanation="review",
+    )
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: ReviewDecision("continue", remember=True),
+    )
+    code, output, _ = _run(
+        monkeypatch, [_install_record("/cache/remind-cancel.deb")], answer="CANCEL\n",
+        script_findings_by_name={"remind-cancel.deb": [finding]},
+    )
+    assert code == 1
+    assert "To remember this review" not in output
+
+
+def test_apt_report_explicitly_shows_incomplete_coverage():
+    rendered = apt_hook._render_assessment("/cache/package.deb", {
+        "status": "incomplete", "scanner": "ClamAV clamscan",
+        "coverage_complete": False, "package": {}, "detections": [],
+        "limitations": ["timed out"],
+    })
+    assert "Status: incomplete" in rendered
+    assert "Coverage complete: no" in rendered
+    assert "Coverage limitation: timed out" in rendered
+
+
+def test_blocked_apt_menu_shows_removal_commands_for_successfully_scanned_archives(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        "scanner.review.interactive_review",
+        lambda **kwargs: captured.update(kwargs),
+    )
+    results = [
+        ("/cache/demo package.deb", {
+            "status": "detected", "coverage_complete": True,
+        }, True),
+        ("/cache/skipped.deb", {
+            "status": "incomplete", "coverage_complete": False,
+        }, False),
+    ]
+
+    apt_hook._show_blocked_menu(
+        StringIO(), report="Review details", reason="malware detected", results=results,
+    )
+
+    assert "Review details" in captured["report"]
+    assert "sudo rm -f -- '/var/cache/apt/archives/demo package.deb'" in captured["report"]
+    assert "/var/cache/apt/archives/skipped.deb" not in captured["report"]
+    assert captured["continue_enabled"] is False
+
+
+def test_apt_cache_removal_commands_are_valid_for_multiple_archive_names():
+    results = [
+        (f"/cache/{name}", {"status": "no_detection", "coverage_complete": True}, True)
+        for name in ("first.deb", "second package.deb")
+    ]
+
+    rendered = apt_hook._render_delete_commands(results)
+
+    assert "sudo rm -f -- /var/cache/apt/archives/first.deb \\\n  '/var/cache/apt/archives/second package.deb'" in rendered
+    assert "+  '/var/cache" not in rendered
+
+
+def test_apt_report_explicitly_shows_incomplete_coverage():
+    rendered = apt_hook._render_assessment("/cache/package.deb", {
+        "status": "incomplete", "scanner": "ClamAV clamscan",
+        "coverage_complete": False, "package": {}, "detections": [],
+        "limitations": ["timed out"],
+    })
+    assert "Status: incomplete" in rendered
+    assert "Coverage complete: no" in rendered
+    assert "Coverage limitation: timed out" in rendered
+
+
+def test_detection_blocks_even_with_exact_terminal_approval(monkeypatch):
+    monkeypatch.setattr(
+        apt_hook, "_prompt_for_detection",
+        lambda terminal=None: pytest.fail("malware detection must never reach approval"),
+    )
     code, output, scanned = _run(
         monkeypatch, [_install_record("/cache/detected.deb")],
         statuses={"detected.deb": "detected"}, answer="INSTALL\n",
     )
-    assert code == 0
+    assert code == 1
     assert len(scanned) == 1
     assert "Test.Signature" in output
-    assert "Explicit INSTALL approval" in output
+    assert "CONTINUE is disabled" in output
+    assert "Explicit INSTALL approval" not in output
 
 
 def test_mixed_clean_and_detected_archives_are_all_scanned_before_approval(monkeypatch):
@@ -206,11 +670,13 @@ def test_mixed_clean_and_detected_archives_are_all_scanned_before_approval(monke
         statuses={"detected.deb": "detected"},
         answer="INSTALL\n",
     )
-    assert code == 0
+    assert code == 1
     assert [path.name for path in scanned] == ["clean.deb", "detected.deb"]
-    assert output.count("Status:") == 2
+    assert output.count("Status:") == 3
+    assert "Transaction vulnerability assessment:" in output
     assert "Test.Signature" in output
-    assert "Explicit INSTALL approval" in output
+    assert "CONTINUE is disabled" in output
+    assert "Explicit INSTALL approval" not in output
 
 
 @pytest.mark.parametrize("answer", ["install\n", "INSTALL \n", "no\n", ""])
@@ -230,15 +696,271 @@ def test_detection_without_tty_is_blocked(monkeypatch):
         statuses={"detected.deb": "detected"},
     )
     assert code == 1
-    assert "explicit terminal approval was not received" in output
+    assert "CONTINUE is disabled" in output
 
 
-def test_prompt_fails_closed_when_no_terminal_can_be_opened(monkeypatch):
-    def unavailable(*args, **kwargs):
-        raise OSError("no controlling terminal")
+def test_prompt_requires_explicit_terminal_and_never_opens_one_implicitly(monkeypatch):
+    monkeypatch.setattr(
+        apt_hook, "open",
+        lambda *args, **kwargs: pytest.fail(
+            "the prompt must not acquire /dev/tty from terminal=None"
+        ),
+        raising=False,
+    )
+    assert apt_hook._prompt_for_detection(None) is False
 
-    monkeypatch.setattr(apt_hook, "open", unavailable, raising=False)
-    assert apt_hook._prompt_for_detection() is False
+
+def test_prompt_fails_closed_when_approval_terminal_is_unavailable(monkeypatch):
+    monkeypatch.setattr(
+        apt_hook, "open",
+        lambda *args, **kwargs: pytest.fail("must not reopen the terminal after privilege drop"),
+        raising=False,
+    )
+    assert apt_hook._prompt_for_detection(apt_hook._NO_APPROVAL_TERMINAL) is False
+
+
+def test_prompt_fails_closed_when_terminal_approval_times_out(monkeypatch):
+    class SelectableTerminal(_Terminal):
+        def fileno(self):
+            return 42
+
+    calls = []
+    monkeypatch.setattr(
+        apt_hook.select, "select",
+        lambda readers, writers, errors, timeout: (calls.append(timeout) or ([], [], [])),
+    )
+    assert apt_hook._prompt_for_detection(SelectableTerminal("INSTALL\n")) is False
+    assert calls == [apt_hook.APPROVAL_TIMEOUT_SECONDS]
+
+
+def test_hook_opens_terminal_after_dropping_privileges(monkeypatch):
+    _install_path_validation(monkeypatch)
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    events = []
+    terminal = _Terminal("INSTALL\n")
+    monkeypatch.setattr(
+        apt_hook, "open",
+        lambda *args, **kwargs: (events.append("open") or terminal),
+        raising=False,
+    )
+    monkeypatch.setattr(apt_hook, "_drop_to_apt_sandbox_user", lambda: events.append("drop"))
+    monkeypatch.setattr(
+        apt_hook, "_prompt_for_detection",
+        lambda selected: (events.append("prompt") or selected is terminal),
+    )
+    output = StringIO()
+    result = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        scanner=lambda _path: (events.append("scan") or _assessment()),
+        output=output,
+    )
+    assert result == 0
+    assert events == ["drop", "scan", "open", "prompt"]
+
+
+def test_prompt_cancels_when_user_interrupts():
+    class InterruptedTerminal:
+        def write(self, value):
+            return len(value)
+
+        def flush(self):
+            return None
+
+        def readline(self):
+            raise KeyboardInterrupt
+
+    assert apt_hook._prompt_for_detection(InterruptedTerminal()) is False
+
+
+def test_prompt_for_detection_binary_terminal_success():
+    """Test successful INSTALL approval with binary unbuffered terminal."""
+    terminal = _BinaryTerminal(b"INSTALL\n")
+    assert apt_hook._prompt_for_detection(terminal) is True
+    assert b"INSTALL to continue" in terminal.output
+
+
+def test_prompt_for_detection_binary_terminal_rejects_lowercase():
+    """Test that lowercase 'install' is rejected with binary terminal."""
+    terminal = _BinaryTerminal(b"install\n")
+    assert apt_hook._prompt_for_detection(terminal) is False
+
+
+def test_prompt_for_detection_binary_terminal_rejects_trailing_space():
+    """Test that 'INSTALL ' with trailing space is rejected with binary terminal."""
+    terminal = _BinaryTerminal(b"INSTALL \n")
+    assert apt_hook._prompt_for_detection(terminal) is False
+
+
+def test_prompt_for_detection_binary_terminal_rejects_empty():
+    """Test that empty input is rejected with binary terminal."""
+    terminal = _BinaryTerminal(b"\n")
+    assert apt_hook._prompt_for_detection(terminal) is False
+
+
+def test_prompt_for_detection_binary_terminal_eof():
+    """Test that EOF is rejected with binary terminal."""
+    terminal = _BinaryTerminal(b"")
+    assert apt_hook._prompt_for_detection(terminal) is False
+
+
+def test_prompt_for_detection_binary_terminal_timeout(monkeypatch):
+    """Test that binary terminal times out correctly."""
+    terminal = _SelectableBinaryTerminal(b"INSTALL\n")
+    calls = []
+    monkeypatch.setattr(
+        apt_hook.select, "select",
+        lambda readers, writers, errors, timeout: (calls.append(timeout) or ([], [], [])),
+    )
+    assert apt_hook._prompt_for_detection(terminal) is False
+    assert calls == [apt_hook.APPROVAL_TIMEOUT_SECONDS]
+
+
+def test_prompt_for_detection_binary_terminal_no_fileno():
+    """Test binary terminal without fileno falls back to synchronous read."""
+    class NoFilenoBinaryTerminal(_BinaryTerminal):
+        def fileno(self):
+            raise OSError("no fileno")
+
+    terminal = NoFilenoBinaryTerminal(b"INSTALL\n")
+    assert apt_hook._prompt_for_detection(terminal) is True
+
+
+def test_prompt_for_detection_binary_terminal_keyboard_interrupt():
+    """Test that KeyboardInterrupt is handled with binary terminal."""
+    class InterruptedBinaryTerminal(_BinaryTerminal):
+        def readline(self):
+            raise KeyboardInterrupt
+
+    assert apt_hook._prompt_for_detection(InterruptedBinaryTerminal(b"")) is False
+
+
+def test_prompt_for_detection_binary_terminal_cleanup_on_error(monkeypatch):
+    """Test terminal cleanup when an error occurs during prompt."""
+    class ErrorBinaryTerminal(_BinaryTerminal):
+        def write(self, value):
+            raise OSError("write failed")
+
+    terminal = ErrorBinaryTerminal(b"INSTALL\n")
+    assert apt_hook._prompt_for_detection(terminal) is False
+
+
+def test_run_hook_with_binary_terminal_success(monkeypatch):
+    """Test full hook run with binary terminal approval."""
+    _install_path_validation(monkeypatch)
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    terminal = _BinaryTerminal(b"INSTALL\n")
+    output = StringIO()
+    code = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        terminal=terminal,
+        scanner=lambda _path: _assessment(),
+        output=output,
+    )
+    assert code == 0
+    assert "Explicit INSTALL approval received" in output.getvalue()
+    assert terminal.closed is False  # hook doesn't close passed-in terminal
+
+
+def test_run_hook_with_binary_terminal_rejection(monkeypatch):
+    """Test full hook run with binary terminal rejection."""
+    _install_path_validation(monkeypatch)
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    terminal = _BinaryTerminal(b"no\n")
+    output = StringIO()
+    code = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        terminal=terminal,
+        scanner=lambda _path: _assessment(),
+        output=output,
+    )
+    assert code == 1
+    assert "explicit terminal approval was not received" in output.getvalue()
+
+
+def test_run_hook_opens_binary_terminal_after_privilege_drop(monkeypatch):
+    """Test that hook opens binary terminal after dropping privileges."""
+    _install_path_validation(monkeypatch)
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    events = []
+    opened_terminals = []
+
+    def mock_open(path, mode, buffering=None, **kwargs):
+        events.append(f"open:{path}:{mode}:{buffering}")
+        terminal = _BinaryTerminal(b"INSTALL\n")
+        opened_terminals.append(terminal)
+        return terminal
+
+    monkeypatch.setattr(apt_hook, "open", mock_open, raising=False)
+    monkeypatch.setattr(apt_hook, "_drop_to_apt_sandbox_user", lambda: events.append("drop"))
+    monkeypatch.setattr(
+        apt_hook, "_prompt_for_detection",
+        lambda selected: (events.append("prompt") or True),
+    )
+    output = StringIO()
+    result = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        scanner=lambda _path: (events.append("scan") or _assessment()),
+        output=output,
+    )
+    assert result == 0
+    assert events[0] == "drop"
+    assert events[1] == "scan"
+    assert any(e.startswith("open:/dev/tty:r+b:0") for e in events)
+    assert "prompt" in events
+    # Verify the opened terminal was closed
+    assert opened_terminals[0].closed is True
+
+
+def test_run_hook_binary_terminal_cleanup_on_prompt_failure(monkeypatch):
+    """Test that binary terminal is closed even when prompt fails."""
+    _install_path_validation(monkeypatch)
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    events = []
+    opened_terminals = []
+
+    def mock_open(path, mode, buffering=None, **kwargs):
+        events.append(f"open:{path}:{mode}:{buffering}")
+        terminal = _BinaryTerminal(b"no\n")
+        opened_terminals.append(terminal)
+        return terminal
+
+    monkeypatch.setattr(apt_hook, "open", mock_open, raising=False)
+    monkeypatch.setattr(apt_hook, "_drop_to_apt_sandbox_user", lambda: events.append("drop"))
+    output = StringIO()
+    result = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        scanner=lambda _path: (events.append("scan") or _assessment()),
+        output=output,
+    )
+    assert result == 1
+    assert opened_terminals[0].closed is True
+
+
+def test_privilege_drop_before_terminal_open(monkeypatch):
+    """Test that privilege drop occurs before terminal is opened."""
+    _install_path_validation(monkeypatch)
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    events = []
+
+    def mock_open(path, mode, buffering=None, **kwargs):
+        events.append(f"open:{path}")
+        return _BinaryTerminal(b"INSTALL\n")
+
+    monkeypatch.setattr(apt_hook, "open", mock_open, raising=False)
+    monkeypatch.setattr(
+        apt_hook, "_drop_to_apt_sandbox_user",
+        lambda: events.append("drop"),
+    )
+    output = StringIO()
+    apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        scanner=lambda _path: (events.append("scan") or _assessment()),
+        output=output,
+    )
+    # drop should happen before open
+    drop_idx = events.index("drop")
+    open_idx = next(i for i, e in enumerate(events) if e.startswith("open:"))
+    assert drop_idx < open_idx
 
 
 @pytest.mark.parametrize("status", ["incomplete", "error", "unavailable"])
@@ -362,6 +1084,7 @@ def test_scanner_uses_trusted_system_path_and_restores_caller_environment(monkey
 
     code = apt_hook.run_apt_preinstall_hook(
         stream=BytesIO(_protocol(_install_record("/cache/demo.deb"))),
+        terminal=_Terminal("INSTALL\n"),
         scanner=scanner,
         output=StringIO(),
     )
@@ -371,20 +1094,69 @@ def test_scanner_uses_trusted_system_path_and_restores_caller_environment(monkey
     assert os.environ["PATH"] == "untrusted-bin"
 
 
-def test_configuration_and_removal_only_transaction_needs_no_scanner(monkeypatch):
-    actions = [
+@pytest.mark.parametrize(
+    "action",
+    [
         "configpkg - - none < 1 amd64 none **CONFIGURE**",
         "oldpkg 1 amd64 none > - - none **REMOVE**",
+    ],
+)
+def test_archive_less_maintainer_script_actions_block_transaction(monkeypatch, action):
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    output = StringIO()
+    code = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(action)),
+        scanner=lambda path: pytest.fail("no archive is scheduled"),
+        output=output,
+    )
+    assert code == 1
+    assert "maintainer-script-capable action(s) have no matching archive" in output.getvalue()
+
+
+def test_missing_archive_report_keeps_expected_package_identity(monkeypatch):
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    monkeypatch.setattr(
+        apt_hook, "_safe_archive_path",
+        lambda _path: (_ for _ in ()).throw(FileNotFoundError("archive missing")),
+    )
+    output = StringIO()
+    result = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(_protocol(_install_record("/cache/demo_1_amd64.deb", "demo"))),
+        scanner=lambda _path: pytest.fail("missing archive must not be scanned"),
+        output=output,
+    )
+    assert result == 1
+    assert "Planned package: demo — target 1 amd64; archive inspection required" in output.getvalue()
+    assert "Status: error" in output.getvalue()
+    assert "archive missing" in output.getvalue()
+    assert "transaction blocked" in output.getvalue()
+
+
+def test_configure_action_without_matching_archive_blocks_scanned_transaction(monkeypatch):
+    actions = [
+        _install_record("/cache/other.deb", "otherpkg"),
+        "configpkg - - none < 1 amd64 none **CONFIGURE**",
     ]
     monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
     output = StringIO()
     code = apt_hook.run_apt_preinstall_hook(
         stream=BytesIO(_protocol(*actions)),
-        scanner=lambda path: pytest.fail("no archive is scheduled"),
+        scanner=lambda path: pytest.fail("transaction must fail before scanning"),
         output=output,
     )
+    assert code == 1
+    assert "configpkg **CONFIGURE**" in output.getvalue()
+
+
+def test_configure_action_with_matching_archive_is_scanned(monkeypatch):
+    actions = [
+        _install_record("/cache/configpkg.deb", "configpkg"),
+        "configpkg - - none < 1 amd64 none **CONFIGURE**",
+    ]
+    code, output, scanned = _run(monkeypatch, actions, answer="INSTALL\n")
     assert code == 0
-    assert "no package archives" in output.getvalue()
+    assert [path.name for path in scanned] == ["configpkg.deb"]
+    assert "does not guarantee" in output
 
 
 def test_unexpected_info_fd_and_oversized_protocol_fail_closed(monkeypatch):
@@ -401,6 +1173,29 @@ def test_unexpected_info_fd_and_oversized_protocol_fail_closed(monkeypatch):
         stream=BytesIO(b"x" * (apt_hook.MAX_PROTOCOL_BYTES + 1)), output=output,
     ) == 1
     assert "Invalid or incomplete APT protocol" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"VERSION 2\nAPT::Architecture=amd64\n\n" + _install_record("/cache/a.deb").encode(),
+        _protocol("malformed action record"),
+        b"VERSION 3\nAPT::Architecture=amd64\n\n",
+    ],
+)
+def test_malformed_transactions_abort_runner_before_scanning(monkeypatch, payload):
+    monkeypatch.delenv("APT_HOOK_INFO_FD", raising=False)
+    output = StringIO()
+
+    code = apt_hook.run_apt_preinstall_hook(
+        stream=BytesIO(payload),
+        scanner=lambda path: pytest.fail("malformed transaction must not reach scanning"),
+        output=output,
+    )
+
+    assert code == 1
+    assert "Invalid or incomplete APT protocol" in output.getvalue()
+    assert "transaction blocked" in output.getvalue()
 
 
 def test_safe_archive_validation_rejects_missing_oversized_directory_and_traversal(

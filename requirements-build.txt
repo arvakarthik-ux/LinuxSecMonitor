@@ -1,0 +1,4 @@
+# Pinned release build frontend and backend. Installer installs these only in
+# its disposable, unprivileged build virtual environment.
+pip==25.3
+setuptools==80.9.0

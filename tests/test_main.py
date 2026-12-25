@@ -2,10 +2,12 @@
 
 import json
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from p4_1_home_rc_guard import guard_primary_home_rc
 import main
 from scanner.package_scanner import Package, PackageScanResult
 from scanner.malware_scanner import MalwareAssessment, MalwareDetection
@@ -54,12 +56,297 @@ def test_apt_preinstall_hook_cli_dispatches_to_hook_runner(monkeypatch):
     assert main.main(["--apt-preinstall-hook"], stdout=StringIO()) == 7
 
 
+def test_apt_integration_status_is_read_only_and_json(monkeypatch):
+    seen = {}
+    def status(**paths):
+        seen.update(paths)
+        return {"status": "disabled", "hook_path": "/test/hook", "state_path": "/test/state"}
+    monkeypatch.setattr(main, "integration_status", status)
+    output = StringIO()
+    assert main.main(["--apt-integration", "status", "--json"], stdout=output) == 0
+    assert json.loads(output.getvalue())["status"] == "disabled"
+    assert seen["apt_conf_dir"] == Path("/etc/apt/apt.conf.d")
+
+
+def test_apt_integration_system_changes_require_root(monkeypatch):
+    monkeypatch.setattr(main, "_is_effective_root", lambda: False)
+    output = StringIO()
+    assert main.main(["--apt-integration", "install"], stdout=output) == 1
+
+
+def test_doctor_cli_emits_json_and_returns_status(monkeypatch):
+    monkeypatch.setattr(main, "collect_diagnostics", lambda: {
+        "status": "supported_host",
+        "python_supported": True,
+        "package_inventory_ready": True,
+        "deb_scan_prerequisites_available": True,
+        "apt_hook_prerequisites_available": False,
+        "commands": {"clamscan": {"available": True, "version": "ClamAV fixture"}},
+        "apt_pre_install_hook_count": 2,
+        "apt_pre_invoke_hook_count": 0,
+        "limitations": ["Hook timing not verified."],
+        "read_only": True,
+    })
+    output = StringIO()
+    assert main.main(["--doctor", "--json"], stdout=output) == 0
+    report = json.loads(output.getvalue())
+    assert report["read_only"] is True
+    assert report["apt_pre_install_hook_count"] == 2
+
+
+def test_doctor_text_reports_apt_hook_registration_order_and_protocol():
+    rendered = main._render_diagnostics_text({
+        "apt_hook_registration": {
+            "status": "conflict", "effective_order": "not_first",
+            "protocol_version": 3,
+        },
+    })
+    assert "LinuxSecMonitor APT hook registration: conflict" in rendered
+    assert "Effective APT hook order: not_first" in rendered
+    assert "APT hook protocol version: 3" in rendered
+
+
+def test_doctor_cli_returns_one_for_incomplete_prerequisites(monkeypatch):
+    monkeypatch.setattr(main, "collect_diagnostics", lambda: {
+        "status": "supported_host", "python_supported": True,
+        "package_inventory_ready": True,
+        "deb_scan_prerequisites_available": False,
+    })
+    assert main.main(["--doctor"], stdout=StringIO()) == 1
+
+
+def test_doctor_returns_one_for_corrupt_allowlist_even_when_scanner_tools_exist(monkeypatch):
+    monkeypatch.setattr(main, "collect_diagnostics", lambda: {
+        "status": "supported_host", "python_supported": True,
+        "package_inventory_ready": True, "deb_scan_prerequisites_available": True,
+        "allowlist": {"status": "error"},
+    })
+    assert main.main(["--doctor"], stdout=StringIO()) == 1
+
+
+def test_safe_run_cli_reports_decision_without_serializing_command_arguments(
+    monkeypatch, tmp_path,
+):
+    report = {
+        "review_status": "review_complete",
+        "coverage_complete": True,
+        "command_status": "not_started",
+        "command_returncode": None,
+        "inventory": {},
+        "malware_assessment": {},
+        "repository_security_assessment": {},
+        "limitations": [],
+    }
+    seen = {}
+    monkeypatch.setattr(main, "review_repository_for_execution", lambda *a, **k: report)
+    monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+    monkeypatch.setattr(main, "open_controlling_terminal", lambda: None)
+
+    def approve(result, repository, command, *, json_output=False):
+        seen["command"] = command
+        seen["json_output"] = json_output
+        result["command_status"] = "completed"
+        result["command_returncode"] = 0
+        return 0
+
+    monkeypatch.setattr(main, "run_reviewed_command", approve)
+    output = StringIO()
+    assert main.main([
+        "--safe-run", str(tmp_path), "--json", "--",
+        "tool", "--token", "secret-value",
+    ], stdout=output) == 0
+    serialized = json.loads(output.getvalue())
+    assert seen["command"] == ["tool", "--token", "secret-value"]
+    assert seen["json_output"] is True
+    assert "secret-value" not in output.getvalue()
+    assert serialized["command_status"] == "completed"
+
+
+def test_safe_run_requires_repository_command_separator_and_command():
+    with pytest.raises(SystemExit) as error:
+        main.main(["--safe-run", "/tmp"], stdout=StringIO())
+    assert error.value.code == 2
+
+
+def test_safe_run_rejects_report_path_inside_repository(tmp_path):
+    assert main.main([
+        "--safe-run", str(tmp_path), "--json", "--output",
+        str(tmp_path / "report.json"), "--", "true",
+    ], stdout=StringIO()) == 2
+
+
+def test_safe_run_cli_blocks_on_incomplete_scan(tmp_path, monkeypatch):
+    """Test that --safe-run blocks when scan is incomplete."""
+    monkeypatch.setattr(
+        main,
+        "review_repository_for_execution",
+        lambda *a, **k: {
+            "review_status": "blocked_incomplete",
+            "coverage_complete": False,
+            "command_status": "not_started",
+            "command_returncode": None,
+            "inventory": {},
+            "malware_assessment": {"status": "incomplete", "coverage_complete": False},
+            "repository_security_assessment": {"status": "completed", "coverage_complete": True},
+            "limitations": ["Incomplete scan"],
+        },
+    )
+    monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+
+    exit_code = main.main([
+        "--safe-run", str(tmp_path), "--",
+        "true",
+    ], stdout=StringIO())
+
+    assert exit_code == 1
+
+
+def test_safe_run_cli_blocks_on_malware_detection(tmp_path, monkeypatch):
+    """Test that --safe-run blocks when malware is detected."""
+    monkeypatch.setattr(
+        main,
+        "review_repository_for_execution",
+        lambda *a, **k: {
+            "review_status": "blocked_detection",
+            "coverage_complete": True,
+            "command_status": "not_started",
+            "command_returncode": None,
+            "inventory": {},
+            "malware_assessment": {"status": "detected", "coverage_complete": True, "detections": [{"name": "Test", "path": "file"}]},
+            "repository_security_assessment": {"status": "completed", "coverage_complete": True},
+            "limitations": [],
+        },
+    )
+    monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+
+    exit_code = main.main([
+        "--safe-run", str(tmp_path), "--",
+        "true",
+    ], stdout=StringIO())
+
+    assert exit_code == 1
+
+
+def test_safe_run_cli_cancellation_returns_three(tmp_path, monkeypatch):
+    """Test that --safe-run returns 3 on CANCEL."""
+    monkeypatch.setattr(
+        main,
+        "review_repository_for_execution",
+        lambda *a, **k: {
+            "review_status": "review_complete",
+            "coverage_complete": True,
+            "command_status": "not_started",
+            "command_returncode": None,
+            "inventory": {},
+            "malware_assessment": {"status": "no_detection", "coverage_complete": True},
+            "repository_security_assessment": {"status": "completed", "coverage_complete": True},
+            "limitations": [],
+        },
+    )
+    monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+    monkeypatch.setattr(main, "open_controlling_terminal", lambda: None)
+
+    def cancelled_runner(result, repository, command, *, json_output=False):
+        result["command_status"] = "cancelled"
+        result["command_returncode"] = None
+        return 3
+
+    monkeypatch.setattr(main, "run_reviewed_command", cancelled_runner)
+
+    exit_code = main.main([
+        "--safe-run", str(tmp_path), "--",
+        "true",
+    ], stdout=StringIO())
+
+    assert exit_code == 3
+
+
+def test_safe_run_cli_json_output_includes_command_outcome(tmp_path, monkeypatch):
+    """Test that --safe-run --json outputs full report including command outcome."""
+    seen = {}
+    monkeypatch.setattr(
+        main,
+        "review_repository_for_execution",
+        lambda *a, **k: {
+            "review_status": "review_complete",
+            "coverage_complete": True,
+            "command_status": "not_started",
+            "command_returncode": None,
+            "inventory": {},
+            "malware_assessment": {"status": "no_detection", "coverage_complete": True},
+            "repository_security_assessment": {"status": "completed", "coverage_complete": True},
+            "limitations": [],
+        },
+    )
+    monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+    monkeypatch.setattr(main, "open_controlling_terminal", lambda: None)
+
+    def approve(result, repository, command, *, json_output=False):
+        seen["json_output"] = json_output
+        result["command_status"] = "completed"
+        result["command_returncode"] = 0
+        return 0
+
+    monkeypatch.setattr(main, "run_reviewed_command", approve)
+    output = StringIO()
+
+    exit_code = main.main([
+        "--safe-run", str(tmp_path), "--json", "--",
+        "tool", "arg",
+    ], stdout=output)
+
+    assert exit_code == 0
+    assert seen["json_output"] is True
+    serialized = json.loads(output.getvalue())
+    assert serialized["command_status"] == "completed"
+    assert serialized["command_returncode"] == 0
+
+
+def test_safe_run_cli_output_write_failure_returns_two(tmp_path, monkeypatch):
+    """Test that --safe-run --output returns 2 on write failure."""
+    monkeypatch.setattr(
+        main,
+        "review_repository_for_execution",
+        lambda *a, **k: {
+            "review_status": "review_complete",
+            "coverage_complete": True,
+            "command_status": "not_started",
+            "command_returncode": None,
+            "inventory": {},
+            "malware_assessment": {"status": "no_detection", "coverage_complete": True},
+            "repository_security_assessment": {"status": "completed", "coverage_complete": True},
+            "limitations": [],
+        },
+    )
+    monkeypatch.setattr(main, "_render_safe_run_text", lambda result: "review preview")
+
+    def approve(result, repository, command, *, json_output=False):
+        result["command_status"] = "completed"
+        result["command_returncode"] = 0
+        return 0
+
+    monkeypatch.setattr(main, "run_reviewed_command", approve)
+    monkeypatch.setattr(
+        main.Path,
+        "write_text",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("mocked disk full")),
+    )
+
+    exit_code = main.main([
+        "--safe-run", str(tmp_path), "--json", "--output", str(tmp_path / "report.json"),
+        "--", "true",
+    ], stdout=StringIO())
+
+    assert exit_code == 2
+
+
 @pytest.mark.parametrize(
     "args",
     [["--apt-preinstall-hook", "--json"], ["--apt-preinstall-hook", "--diagnostics"],
      ["--apt-preinstall-hook", "--scan-deb", "demo.deb"],
      ["--apt-preinstall-hook", "--preinstall-deb", "demo.deb"],
      ["--apt-preinstall-hook", "--scan-repo", "repository"],
+     ["--doctor", "--scan-repo", "repository"],
      ["--include-generated"],
      ["--apt-preinstall-hook", "--output", "report.json"]],
 )
@@ -69,7 +356,20 @@ def test_cli_rejects_conflicting_modes_or_unscoped_generated_option(args):
     assert error.value.code == 2
 
 
-def test_scan_deb_cli_keeps_malware_report_separate_and_serializes_json(monkeypatch):
+def _mock_kali_system_info(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "collect_system_info",
+        lambda: SystemInfo(
+            operating_system="Linux", distribution="Kali GNU/Linux",
+            distribution_version="2026.3", kernel_version="test-kernel",
+            architecture="x86_64", python_version="3.14.0", hostname="fixture",
+        ),
+    )
+
+
+def test_scan_deb_cli_includes_unsupported_vulnerability_assessment(monkeypatch):
+    _mock_kali_system_info(monkeypatch)
     monkeypatch.setattr(
         main,
         "scan_deb",
@@ -92,10 +392,141 @@ def test_scan_deb_cli_keeps_malware_report_separate_and_serializes_json(monkeypa
     assert report["detections"][0] == {
         "name": "Test.Signature", "path": "payload/usr/bin/demo",
     }
-    assert "vulnerability_assessment" not in report
+    assert report["vulnerability_assessment"]["assessment_status"] == "unsupported"
+
+
+def test_scan_deb_assesses_source_identity_and_json_report(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "collect_system_info",
+        lambda: SystemInfo(
+            operating_system="Linux", distribution="Debian GNU/Linux 12 (bookworm)",
+            distribution_version="12", kernel_version="test-kernel",
+            architecture="x86_64", python_version="3.14.0", hostname="fixture",
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_deb",
+        lambda path: MalwareAssessment(
+            status="no_detection", scanner="ClamAV clamscan",
+            package={
+                "name": "demo-bin", "version": "1.2-3", "architecture": "amd64",
+                "source_name": "demo-source", "source_version": "1.2-2",
+            }, coverage_complete=True,
+        ),
+    )
+    seen = {}
+    vulnerability = VulnerabilityAssessmentReport(
+        "no_known_match", "Debian GNU/Linux 12 (bookworm)", "12", "test-provider",
+        None, [PackageAssessment("demo-bin", "1.2-3", "no_known_match", "No matching record.", [])],
+    )
+
+    def assess(packages, distribution, release):
+        seen["packages"] = packages
+        seen["distribution"] = distribution
+        seen["release"] = release
+        return vulnerability
+
+    monkeypatch.setattr(main, "assess_packages", assess)
+    output = StringIO()
+
+    exit_code = main.main(["--scan-deb", "demo.deb", "--json"], stdout=output)
+
+    report = json.loads(output.getvalue())
+    assert exit_code == 0
+    assert seen["packages"] == [Package("demo-bin", "1.2-3", "demo-source", "1.2-2")]
+    assert seen["distribution"] == "Debian GNU/Linux 12 (bookworm)"
+    assert seen["release"] == "12"
+    assert report["vulnerability_assessment"]["assessment_status"] == "no_known_match"
+
+
+def test_scan_deb_does_not_substitute_binary_version_for_missing_debian_source(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "collect_system_info",
+        lambda: SystemInfo(
+            operating_system="Linux", distribution="Debian GNU/Linux 12 (bookworm)",
+            distribution_version="12", kernel_version="test-kernel",
+            architecture="x86_64", python_version="3.14.0", hostname="fixture",
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_deb",
+        lambda path: MalwareAssessment(
+            status="no_detection", scanner="test scanner",
+            package={"name": "demo-bin", "version": "1.2-3"},
+            coverage_complete=True,
+        ),
+    )
+    output = StringIO()
+
+    exit_code = main.main(["--scan-deb", "demo.deb", "--json"], stdout=output)
+
+    report = json.loads(output.getvalue())
+    assert exit_code == 1
+    assert report["vulnerability_assessment"]["assessment_status"] == "requires_review"
+    assert report["vulnerability_assessment"]["packages"][0]["assessment_status"] == "requires_review"
+
+
+def test_scan_deb_returns_failure_when_vulnerability_assessment_is_unsupported(monkeypatch):
+    _mock_kali_system_info(monkeypatch)
+    monkeypatch.setattr(
+        main,
+        "scan_deb",
+        lambda path: MalwareAssessment(
+            status="no_detection", scanner="test scanner",
+            package={"name": "demo", "version": "1.0"},
+            coverage_complete=True,
+        ),
+    )
+    # Kali's assessment is unsupported, so a clean malware scan alone is not
+    # represented by a successful combined scan exit status.
+    output = StringIO()
+
+    exit_code = main.main(["--scan-deb", "demo.deb", "--json"], stdout=output)
+
+    assert exit_code == 1
+    assert json.loads(output.getvalue())["vulnerability_assessment"]["assessment_status"] == "unsupported"
+
+
+def test_scan_deb_converts_unexpected_vulnerability_failure_to_error(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "collect_system_info",
+        lambda: SystemInfo(
+            operating_system="Linux", distribution="Debian GNU/Linux 12 (bookworm)",
+            distribution_version="12", kernel_version="test-kernel",
+            architecture="x86_64", python_version="3.14.0", hostname="fixture",
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_deb",
+        lambda path: MalwareAssessment(
+            status="no_detection", scanner="test scanner",
+            package={"name": "demo", "version": "1.0"},
+            coverage_complete=True,
+        ),
+    )
+    monkeypatch.setattr(
+        main, "assess_packages",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("private detail")),
+    )
+    output = StringIO()
+
+    exit_code = main.main(["--scan-deb", "demo.deb", "--json"], stdout=output)
+
+    report = json.loads(output.getvalue())
+    assert exit_code == 1
+    assert report["vulnerability_assessment"]["assessment_status"] == "error"
+    assert "RuntimeError" in report["vulnerability_assessment"]["error"]
+    assert "private detail" not in output.getvalue()
 
 
 def test_scan_deb_text_report_explains_status_and_safety_limit(monkeypatch):
+    _mock_kali_system_info(monkeypatch)
     monkeypatch.setattr(
         main,
         "scan_deb",
@@ -118,9 +549,12 @@ def test_scan_deb_text_report_explains_status_and_safety_limit(monkeypatch):
     assert "Scanner: ClamAV clamscan" in text
     assert "Coverage limitation: A symbolic link was skipped." in text
     assert "No detection does not guarantee" in text
+    assert "Vulnerability assessment:" in text
+    assert "Status: unsupported" in text
 
 
 def _prepare_preinstall(monkeypatch, tmp_path, *, status="no_detection", coverage=True):
+    _mock_kali_system_info(monkeypatch)
     package_path = tmp_path / "downloaded package.deb"
     package_path.write_bytes(b"fixture package bytes")
     monkeypatch.setattr(main.tempfile, "tempdir", str(tmp_path), raising=False)
@@ -184,9 +618,12 @@ def test_preinstall_deb_requires_explicit_confirmation_and_keeps_json_stdout_cle
     report = json.loads(stdout.getvalue())
     assert exit_code == 0
     assert report["malware_assessment"]["status"] == "no_detection"
+    assert report["malware_assessment"]["vulnerability_assessment"]["assessment_status"] == "unsupported"
     assert report["installation"]["status"] == "installed"
     stderr = capsys.readouterr().err
     assert "does not guarantee safety" in stderr
+    assert "Vulnerability assessment:" in stderr
+    assert "Status: unsupported" in stderr
     assert "only the requested .deb snapshot was scanned" in stderr
     assert "dependency packages that were not scanned" in stderr
     assert len(commands) == 5
@@ -520,6 +957,34 @@ def test_malware_text_escapes_package_and_detection_terminal_controls():
     assert "\r" not in text
 
 
+def test_malware_text_displays_maintainer_script_review_separately():
+    report = {
+        "status": "no_detection",
+        "scanner": "dpkg-deb + ClamAV clamscan",
+        "package": {"name": "demo", "version": "1.0"},
+        "detections": [],
+        "maintainer_script_findings": [{
+            "rule_id": "download-piped-to-shell",
+            "severity": "high",
+            "path": "control/postinst\x1b[2J",
+            "line_number": 3,
+            "evidence": "Selected pattern matched; command omitted.",
+            "explanation": "Inspect this script before installation.",
+        }],
+        "error": None,
+        "limitations": [],
+    }
+
+    text = main._render_malware_text(report)
+
+    assert "Status: no_detection" in text
+    assert "Maintainer-script static review (heuristic; scripts were not executed)" in text
+    assert "Review lead [high]: download-piped-to-shell at control/postinst\\x1b[2J:3" in text
+    assert "command omitted" in text
+    assert "do not establish malicious behavior" in text
+    assert "\x1b" not in text
+
+
 def test_scan_repo_cli_text_displays_separate_inventory_and_malware_results(
     tmp_path, monkeypatch
 ):
@@ -739,9 +1204,21 @@ def test_repository_security_renderer_escapes_controls_and_handles_legacy_data()
     assert "package\\r.json" in rendered
     assert "token redacted\\n" in rendered
     assert "Review this.\\x1b[31m" in rendered
+    assert "Context:" not in rendered
     assert "\x1b" not in rendered
     assert "\r" not in rendered
     assert "Review findings: None reported" in main._render_repository_security_text({"findings": None})
+
+
+def test_repository_security_renderer_displays_available_context():
+    rendered = main._render_repository_security_text({
+        "findings": [{
+            "rule_id": "token-like-value", "severity": "high", "path": "docs/README.md",
+            "context": "documentation", "evidence": "redacted", "explanation": "Review it.",
+        }],
+    })
+
+    assert "Context: documentation" in rendered
 
 
 def test_scan_repo_text_escapes_control_characters_in_malware_paths_and_errors():
@@ -798,6 +1275,186 @@ def test_scan_repo_cli_reports_missing_path_in_text(tmp_path):
     assert "not a readable directory" in output.getvalue()
 
 
+def test_review_repository_cli_runs_all_three_scanners(tmp_path, monkeypatch):
+    """Test that --review-repository runs inventory, malware, and security scanners."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("# Test\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "config").write_text("[core]\n")
+
+    monkeypatch.setattr(
+        main,
+        "scan_repository_malware",
+        lambda path: RepositoryMalwareAssessment(
+            status="no_detection", scanner="ClamAV clamscan",
+            repository_path=str(path), files_scanned=1, bytes_scanned=10,
+            coverage_complete=True,
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_repository_security",
+        lambda path, include_generated: RepositorySecurityAssessment(
+            status="completed", repository_path=str(path),
+            files_inspected=1, bytes_inspected=10, coverage_complete=True,
+        ),
+    )
+    output = StringIO()
+
+    exit_code = main.main(["--review-repository", str(root)], stdout=output)
+
+    assert exit_code == 0
+    report = output.getvalue()
+    assert "repository inventory" in report
+    assert "Repository malware assessment:" in report
+    assert "Repository static security review:" in report
+    assert "Status: no_detection" in report
+    assert "Review findings: None reported" in report
+
+
+def test_review_repository_cli_json_output(tmp_path, monkeypatch):
+    """Test that --review-repository --json outputs structured JSON."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='demo'\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "config").write_text("[core]\n")
+
+    monkeypatch.setattr(
+        main,
+        "scan_repository_malware",
+        lambda path: RepositoryMalwareAssessment(
+            status="no_detection", repository_path=str(path),
+            files_scanned=1, bytes_scanned=12, coverage_complete=True,
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_repository_security",
+        lambda path, include_generated: RepositorySecurityAssessment(
+            status="completed", repository_path=str(path),
+            files_inspected=1, bytes_inspected=12, coverage_complete=True,
+        ),
+    )
+
+    exit_code = main.main(["--review-repository", str(root), "--json"], stdout=StringIO())
+
+    assert exit_code == 0
+
+
+def test_review_repository_cli_text_output_includes_assessments(tmp_path, monkeypatch):
+    """Test that --review-repository outputs text with all three assessments."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("# Test\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "config").write_text("[core]\n")
+
+    monkeypatch.setattr(
+        main,
+        "scan_repository_malware",
+        lambda path: RepositoryMalwareAssessment(
+            status="no_detection", scanner="ClamAV clamscan",
+            repository_path=str(path), files_scanned=1, bytes_scanned=10,
+            coverage_complete=True,
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_repository_security",
+        lambda path, include_generated: RepositorySecurityAssessment(
+            status="completed", repository_path=str(path),
+            files_inspected=1, bytes_inspected=10, coverage_complete=True,
+        ),
+    )
+    output = StringIO()
+
+    exit_code = main.main(["--review-repository", str(root)], stdout=output)
+
+    assert exit_code == 0
+    report = output.getvalue()
+    assert "Repository:" in report
+    assert "Files observed:" in report
+    assert "Repository malware assessment:" in report
+    assert "Repository static security review:" in report
+
+
+def test_review_repository_cli_json_output_file(tmp_path, monkeypatch):
+    """Test that --review-repository --json --output writes JSON to file."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "go.mod").write_text("module example\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "config").write_text("[core]\n")
+    report_path = tmp_path / "review.json"
+
+    monkeypatch.setattr(
+        main,
+        "scan_repository_malware",
+        lambda path: RepositoryMalwareAssessment(
+            status="no_detection", repository_path=str(path),
+            files_scanned=1, bytes_scanned=12, coverage_complete=True,
+        ),
+    )
+    monkeypatch.setattr(
+        main,
+        "scan_repository_security",
+        lambda path, include_generated: RepositorySecurityAssessment(
+            status="completed", repository_path=str(path),
+            files_inspected=1, bytes_inspected=12, coverage_complete=True,
+        ),
+    )
+
+    exit_code = main.main([
+        "--review-repository", str(root), "--json", "--output", str(report_path),
+    ], stdout=StringIO())
+
+    assert exit_code == 0
+    assert report_path.exists()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "completed"
+    assert report["coverage_complete"] is True
+    assert report["files_scanned"] == 1
+    assert "manifests" in report
+    assert report["malware_assessment"]["status"] == "no_detection"
+    assert report["malware_assessment"]["coverage_complete"] is True
+    assert report["repository_security_assessment"]["status"] == "completed"
+    assert "vulnerability_assessment" not in report
+
+
+def test_review_repository_cli_validates_path_rejects_symlink(tmp_path, monkeypatch):
+    """Test that --review-repository rejects symlinks."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "README.md").write_text("# Test\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "config").write_text("[core]\n")
+    symlink = tmp_path / "symlink_repo"
+    try:
+        symlink.symlink_to(root)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation not supported")
+
+    output = StringIO()
+    exit_code = main.main(["--review-repository", str(symlink)], stdout=output)
+
+    assert exit_code == 1
+    assert "symbolic link" in output.getvalue() or "directory junction" in output.getvalue()
+
+
+def test_review_repository_cli_validates_path_rejects_non_directory(tmp_path):
+    """Test that --review-repository rejects non-directories."""
+    file_path = tmp_path / "not_a_dir.txt"
+    file_path.write_text("not a directory")
+
+    output = StringIO()
+    exit_code = main.main(["--review-repository", str(file_path)], stdout=output)
+
+    assert exit_code == 1
+    assert "not a readable directory" in output.getvalue() or "not a real directory" in output.getvalue()
+
+
 def test_repository_text_escapes_untrusted_manifest_path_controls():
     result = {
         "status": "completed",
@@ -821,6 +1478,92 @@ def test_repository_text_escapes_untrusted_manifest_path_controls():
     assert "\\x1b[31m" in text
     assert "\x1b" not in text
     assert "\r" not in text
+
+
+def test_repository_text_escapes_skipped_entry_details_and_supports_legacy_reports():
+    legacy_report = {
+        "status": "incomplete",
+        "repository_path": "repo",
+        "files_observed": 1,
+        "files_scanned": 0,
+        "files_skipped": 1,
+        "bytes_scanned": 0,
+        "limitations": ["A symbolic link was skipped."],
+        "errors": [],
+        "coverage_complete": False,
+    }
+    assert "Skipped-entry details:" not in main._render_repository_text(legacy_report)
+
+    report = {
+        **legacy_report,
+        "skipped_entry_details": [{
+            "path": "unsafe\x1b[2J\r\nforged",
+            "reason": "symlink_or_junction",
+        }],
+        "skipped_entry_details_omitted": 2,
+    }
+    text = main._render_repository_text(report)
+
+    assert "Skipped-entry details:" in text
+    assert "unsafe\\x1b[2J\\r\\nforged: symlink_or_junction" in text
+    assert "and 2 additional skipped entries omitted" in text
+    assert "\x1b" not in text
+    assert "\r" not in text
+
+
+def test_repository_assessment_text_renders_bounded_skip_details_safely():
+    malware = {
+        "status": "incomplete",
+        "scanner": "ClamAV",
+        "coverage_complete": False,
+        "files_scanned": 3,
+        "bytes_scanned": 10,
+        "entries_skipped": 1,
+        "skipped_entry_details": [{
+            "path": "archive\x1b[31m.zip",
+            "reason": "encrypted_archive_content",
+        }],
+        "skipped_entry_details_omitted": 0,
+        "detections": [],
+        "errors": [],
+        "limitations": ["Encrypted content was not examined."],
+    }
+    static_review = {
+        "status": "incomplete",
+        "coverage_complete": False,
+        "files_inspected": 3,
+        "bytes_inspected": 10,
+        "entries_skipped": 1,
+        "generated_paths_excluded": 1,
+        "skipped_entry_details": [{
+            "path": "src/link\r\nforged",
+            "reason": "symlink",
+        }],
+        "skipped_entry_details_omitted": 0,
+        "findings": [],
+        "errors": [],
+        "limitations": ["Symlinks were skipped."],
+    }
+
+    malware_text = main._render_repository_malware_text(malware)
+    static_text = main._render_repository_security_text(static_review)
+    legacy_malware = {
+        key: value for key, value in malware.items()
+        if key not in {"entries_skipped", "skipped_entry_details", "skipped_entry_details_omitted"}
+    }
+    legacy_static = {
+        key: value for key, value in static_review.items()
+        if key not in {"entries_skipped", "skipped_entry_details", "skipped_entry_details_omitted"}
+    }
+
+    assert "Entries skipped: 1" in malware_text
+    assert "archive\\x1b[31m.zip: encrypted_archive_content" in malware_text
+    assert "\x1b" not in malware_text
+    assert "Entries skipped: 1" in static_text
+    assert "src/link\\r\\nforged: symlink" in static_text
+    assert "\r" not in static_text
+    assert "Entries skipped:" not in main._render_repository_malware_text(legacy_malware)
+    assert "Entries skipped:" not in main._render_repository_security_text(legacy_static)
 
 
 def test_json_output_file(tmp_path, monkeypatch, capsys):
@@ -1622,3 +2365,131 @@ def test_build_result_uses_internal_source_metadata_without_changing_inventory_j
     assert result["package_scan"]["packages"] == [
         {"name": "openssh-server", "version": "1:9.2p1-2"}
     ]
+
+
+def test_wrapper_integration_status_text_reports_core_fields(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    output = StringIO()
+
+    exit_code = main.main(["--wrapper-integration", "status"], stdout=output)
+
+    text = output.getvalue()
+    assert exit_code == 0
+    assert "Shell: bash" in text
+    assert "Wrapper directory:" in text
+    assert str(tmp_path / ".local" / "bin") in text
+    assert "Shim status:" in text
+    assert "Shell RC file:" in text
+    assert "Shell RC marker:" in text
+    assert "PATH precedence:" in text
+    assert "git resolution:" in text
+
+
+def test_wrapper_integration_status_json_includes_reported_fields(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    output = StringIO()
+
+    exit_code = main.main(["--wrapper-integration", "status", "--json"], stdout=output)
+
+    report = json.loads(output.getvalue())
+    assert exit_code == 0
+    assert report["shell"] == "bash"
+    assert report["wrapper_dir"] == str(tmp_path / ".local" / "bin")
+    assert "rc_configured" in report
+    assert report["rc_file"] == str(tmp_path / ".bashrc")
+    assert "shim_status" in report
+    assert "path_precedence" in report
+    assert "git_resolution" in report
+
+
+def test_wrapper_integration_rejects_unknown_action():
+    with pytest.raises(SystemExit) as error:
+        main.main(["--wrapper-integration", "bogus"], stdout=StringIO())
+    assert error.value.code == 2
+
+
+def test_wrapper_integration_rejects_conflicting_modes(tmp_path):
+    with pytest.raises(SystemExit) as error:
+        main.main(
+            ["--wrapper-integration", "status", "--scan-repo", str(tmp_path)],
+            stdout=StringIO(),
+        )
+    assert error.value.code == 2
+
+    with pytest.raises(SystemExit) as error:
+        main.main(
+            ["--wrapper-integration", "status", "--output", "x.json"],
+            stdout=StringIO(),
+        )
+    assert error.value.code == 2
+
+    with pytest.raises(SystemExit) as error:
+        main.main(
+            ["--wrapper-integration", "install", "--diagnostics"],
+            stdout=StringIO(),
+        )
+    assert error.value.code == 2
+
+
+def test_wrapper_integration_install_failure_reports_errors_and_returns_nonzero(
+    tmp_path, monkeypatch,
+):
+    from src.wrapper.install import WrapperInstaller
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setattr(
+        WrapperInstaller,
+        "install",
+        lambda self: SimpleNamespace(
+            success=False,
+            message="install failed",
+            errors=["Could not replace /home/user/.local/bin/lsmonitor-git: permission denied"],
+            modified_files=[],
+            backed_up_files=[],
+            retained_files=[],
+        ),
+    )
+    output = StringIO()
+
+    exit_code = main.main(["--wrapper-integration", "install"], stdout=output)
+
+    assert exit_code != 0
+    assert "Could not replace /home/user/.local/bin/lsmonitor-git: permission denied" in output.getvalue()
+    assert "Wrapper install: failed" in output.getvalue()
+
+def test_wrapper_integration_fails_closed_when_install_package_is_missing(
+    monkeypatch, capsys,
+):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "src.wrapper.install", None)
+
+    exit_code = main.main(["--wrapper-integration", "status"], stdout=StringIO())
+
+    assert exit_code == 1
+    assert "Recovery" in capsys.readouterr().err
+
+
+def test_wrapper_integration_fails_closed_when_install_module_is_broken(
+    monkeypatch, capsys,
+):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "src.wrapper.install":
+            raise RuntimeError("simulated broken wrapper module")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    exit_code = main.main(["--wrapper-integration", "status"], stdout=StringIO())
+
+    assert exit_code == 1
+    error = capsys.readouterr().err
+    assert "simulated broken wrapper module" in error
+    assert "Recovery" in error
+    assert "Traceback" not in error
