@@ -17,6 +17,22 @@ from src.wrapper.core import CommandWrapper
 from src.wrapper.approval import ApprovalManager, ApprovalRecord
 
 
+@pytest.fixture
+def clean_clamscan_fixture(tmp_path, monkeypatch):
+    """Provide an executable ClamAV stand-in through the trusted command map."""
+    import scanner.repository_malware_scanner as repository_malware
+
+    fake_clamscan = tmp_path / "clamscan"
+    fake_clamscan.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_clamscan.chmod(0o700)
+    monkeypatch.setitem(
+        repository_malware._SYSTEM_COMMAND_PATHS,
+        "clamscan",
+        str(fake_clamscan),
+    )
+    return fake_clamscan
+
+
 class TestTrustedExecutableResolution:
     """Tests for trusted executable resolution using only approved system paths."""
 
@@ -475,9 +491,21 @@ class TestArgvPreserved:
         assert decision.original_argv == ("git", "checkout", "-b", "feature-branch")
         assert decision.argv == ("git", "checkout", "-b", "feature-branch")
 
-    def test_argv_preserved_in_execution(self, monkeypatch):
+    def test_argv_preserved_in_execution(
+        self, monkeypatch, tmp_path, clean_clamscan_fixture,
+    ):
         """Test that argv is passed correctly to subprocess."""
         monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        import scanner.repository_security_scanner as git_security
+        system_config = tmp_path / "system.gitconfig"
+        system_config.write_text("[core]\n", encoding="utf-8")
+        git_home = tmp_path / "git-home"
+        git_home.mkdir()
+        monkeypatch.setenv("HOME", str(git_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        monkeypatch.setattr(
+            git_security, "_system_git_config_path", lambda: system_config,
+        )
         import scanner.signature_info as signature_metadata
         monkeypatch.setattr(signature_metadata, "signature_info", lambda: {"age_days": 0})
         # Create a temp directory with a valid git repo for scanning

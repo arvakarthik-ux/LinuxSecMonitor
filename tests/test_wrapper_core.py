@@ -25,6 +25,26 @@ from src.wrapper.detection import RepositoryDetector, RepositoryInfo, Repository
 from src.wrapper.cache import ScanCache, CacheKey
 
 
+@pytest.fixture
+def deterministic_git_config(monkeypatch, tmp_path):
+    """Use isolated, real Git config files for hook coverage assessments."""
+    import scanner.repository_security_scanner as git_security
+
+    system_config = tmp_path / "system.gitconfig"
+    system_config.write_text("[core]\n", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text("", encoding="utf-8")
+    xdg_config = tmp_path / "xdg" / "git" / "config"
+    xdg_config.parent.mkdir(parents=True)
+    xdg_config.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config.parent.parent))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    monkeypatch.setattr(git_security, "_system_git_config_path", lambda: system_config)
+
+
 def test_fresh_venv_setup_route_matches_only_exact_command_and_checkout():
     assert _is_fresh_venv_setup(
         "python3", ("python3", "-m", "venv", ".venv"), FRESH_CHECKOUT_ROOT,
@@ -597,14 +617,11 @@ class TestScannerIntegration:
     @patch("src.wrapper.report.build_unified_report")
     @patch("src.wrapper.approval.ApprovalManager.request_approval")
     @patch("src.wrapper.approval.ApprovalManager.consume")
-    def test_tier1_calls_scanners(self, mock_consume, mock_request, mock_report, mock_scan, mock_run, monkeypatch):
+    def test_tier1_calls_scanners(
+        self, mock_consume, mock_request, mock_report, mock_scan, mock_run,
+        deterministic_git_config,
+    ):
         """Test Tier 1 execution calls scanner orchestration."""
-        import scanner.repository_security_scanner as git_security
-
-        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-        monkeypatch.setattr(
-            git_security, "_system_git_config_path", lambda: Path("/etc/gitconfig"),
-        )
         mock_scan.return_value = {
             "coverage_complete": True,
             "repository_content_hash": "abc123",
@@ -643,14 +660,10 @@ class TestScannerIntegration:
     @patch("src.wrapper.core.CommandWrapper._run_command")
     @patch("src.wrapper.scanners.ScannerOrchestrator.scan")
     @patch("src.wrapper.report.build_unified_report")
-    def test_tier2_runs_scans(self, mock_report, mock_scan, mock_run, monkeypatch):
+    def test_tier2_runs_scans(
+        self, mock_report, mock_scan, mock_run, deterministic_git_config,
+    ):
         """Test Tier 2 execution runs scanner orchestration."""
-        import scanner.repository_security_scanner as git_security
-
-        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-        monkeypatch.setattr(
-            git_security, "_system_git_config_path", lambda: Path("/etc/gitconfig"),
-        )
         mock_scan.return_value = {
             "coverage_complete": True,
             "repository_content_hash": "abc123",
