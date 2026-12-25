@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,8 +28,19 @@ from src.wrapper.cache import ScanCache, CacheKey
 
 @pytest.fixture
 def deterministic_git_config(monkeypatch, tmp_path):
-    """Use isolated, real Git config files for hook coverage assessments."""
+    """Use a temporary repository and isolated real Git config files."""
     import scanner.repository_security_scanner as git_security
+
+    rejected_git_environment = {
+        "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
+        "GIT_COMMON_DIR", "GIT_WORK_TREE",
+    }
+    for key in tuple(os.environ):
+        if key in rejected_git_environment or key.startswith((
+            "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
+        )):
+            monkeypatch.delenv(key, raising=False)
 
     system_config = tmp_path / "system.gitconfig"
     system_config.write_text("[core]\n", encoding="utf-8")
@@ -39,10 +51,19 @@ def deterministic_git_config(monkeypatch, tmp_path):
     xdg_config.parent.mkdir(parents=True)
     xdg_config.write_text("", encoding="utf-8")
 
+    repo = tmp_path / "repository"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config.parent.parent))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    subprocess.run(
+        ["git", "init", "--quiet", str(repo)], cwd=tmp_path,
+        check=True, capture_output=True, text=True,
+    )
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
-    monkeypatch.setattr(git_security, "_system_git_config_path", lambda: system_config)
+    monkeypatch.setattr(
+        git_security, "_system_git_config_path", lambda: system_config,
+    )
+    return repo
 
 
 def test_fresh_venv_setup_route_matches_only_exact_command_and_checkout():
@@ -634,9 +655,18 @@ class TestScannerIntegration:
             "repository_changed_during_scan": False,
             "findings": [],
         }
-        from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
-        hook_status, hook_findings, hook_fingerprint, _, _ = assess_git_hook_config_coverage_with_reason(
-            Path.cwd(), argv=("git", "checkout", "main"),
+        from scanner.repository_security_scanner import (
+            assess_git_hook_config_coverage_with_reason,
+        )
+        (
+            hook_status, hook_findings, hook_fingerprint, hook_reason,
+            hook_diagnostics,
+        ) = assess_git_hook_config_coverage_with_reason(
+            deterministic_git_config, argv=("git", "checkout", "main"),
+        )
+        assert hook_status == "complete", (
+            f"Git hook assessment status={hook_status}; reason={hook_reason}; "
+            f"diagnostics={hook_diagnostics}"
         )
         mock_report.return_value.update({
             "git_hook_config_coverage": hook_status,
@@ -647,7 +677,9 @@ class TestScannerIntegration:
         mock_consume.return_value = True
         mock_run.return_value = 0
 
-        wrapper = CommandWrapper("git", ["git", "checkout", "main"])
+        wrapper = CommandWrapper(
+            "git", ["git", "checkout", "main"], cwd=deterministic_git_config,
+        )
         result = wrapper.execute()
 
         mock_scan.assert_called_once()
@@ -677,9 +709,18 @@ class TestScannerIntegration:
             "findings": [],
             "scanner_errors": {},
         }
-        from scanner.repository_security_scanner import assess_git_hook_config_coverage_with_reason
-        hook_status, hook_findings, hook_fingerprint, _, _ = assess_git_hook_config_coverage_with_reason(
-            Path.cwd(), argv=("git", "status"),
+        from scanner.repository_security_scanner import (
+            assess_git_hook_config_coverage_with_reason,
+        )
+        (
+            hook_status, hook_findings, hook_fingerprint, hook_reason,
+            hook_diagnostics,
+        ) = assess_git_hook_config_coverage_with_reason(
+            deterministic_git_config, argv=("git", "status"),
+        )
+        assert hook_status == "complete", (
+            f"Git hook assessment status={hook_status}; reason={hook_reason}; "
+            f"diagnostics={hook_diagnostics}"
         )
         mock_report.return_value.update({
             "git_hook_config_coverage": hook_status,
@@ -688,7 +729,9 @@ class TestScannerIntegration:
         })
         mock_run.return_value = 0
 
-        wrapper = CommandWrapper("git", ["git", "status"])
+        wrapper = CommandWrapper(
+            "git", ["git", "status"], cwd=deterministic_git_config,
+        )
         result = wrapper.execute()
 
         mock_scan.assert_called_once()
