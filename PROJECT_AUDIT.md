@@ -2,6 +2,11 @@
 
 Audit date: 2026-10-28
 
+**Current platform scope (2026-12-25):** This audit is a historical engineering
+record. LinuxSecMonitor's only officially supported operating system is now
+Kali Linux. Debian/Ubuntu references below describe compatibility code or the
+scope understood at the audit date, not current platform support.
+
 ## Repository state
 
 - Repository root: `/home/kali/LinuxSecMonitor`.

@@ -11,14 +11,29 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from scanner import repository_malware_scanner as repository_malware
 from scanner import repository_security_scanner as repository_security
-from scanner.repository_malware_scanner import RepositoryMalwareAssessment, RepositoryMalwareDetection
+from scanner.repository_malware_scanner import (
+    MAX_REPORTED_SKIP_SIZE_BYTES,
+    RepositoryMalwareAssessment,
+    RepositoryMalwareDetection,
+)
 from scanner.repository_scanner import RepositoryScanResult
 from scanner.repository_security_scanner import RepositorySecurityAssessment, RepositorySecurityFinding
 from src.wrapper.approval import ApprovalManager
 from src.wrapper.core import CommandWrapper
-from src.wrapper.report import build_unified_report, classify_severity, render_json
+from src.wrapper.report import (
+    SAFE_MALWARE_SKIP_REASONS,
+    SAFE_SCANNER_REASON_CODES,
+    build_unified_report,
+    classify_severity,
+    render_json,
+    render_terminal,
+)
 from src.wrapper.scanners import ScannerOrchestrator, _serialized_scan
 import src.wrapper.scanners as wrapper_scanners
 
@@ -338,6 +353,7 @@ def test_hook_config_diagnostic_report_serialization_is_allowlisted():
     })
 
     assert report["git_hook_config_coverage"] == "unavailable"
+    assert report["git_hook_config_reason_code"] == "config_syntax_unsupported"
     assert report["coverage_complete"] is False
     assert report["git_hook_config_diagnostics"] == [
         {"source": "local", "outcome": "unsupported_syntax",
@@ -466,6 +482,58 @@ def test_orchestrator_checks_hook_config_on_original_repository(tmp_path, monkey
     assert build_unified_report(result)["git_hook_config_coverage"] == "incomplete"
 
 
+def test_normal_snapshot_scan_reports_generic_limit_for_clamav_limit_alert(
+    tmp_path, monkeypatch,
+):
+    """A ClamAV scan-limit alert must remain an incomplete wrapper result."""
+    import scanner.signature_info as signature_module
+
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    (repository / "payload.zip").write_bytes(b"controlled archive fixture")
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    monkeypatch.setattr(
+        wrapper_scanners,
+        "assess_git_hook_config_coverage_with_reason",
+        lambda *_args, **_kwargs: ("complete", [], "a" * 64, "complete", []),
+    )
+    monkeypatch.setattr(
+        repository_malware, "_find_clamscan",
+        lambda _root: ("/usr/bin/clamscan", None),
+    )
+
+    def report_clamav_limit(command, **_kwargs):
+        staged_root = command[-1]
+        return SimpleNamespace(
+            returncode=1,
+            stdout=f"{staged_root}/00000001: Heuristics.Limits.Exceeded FOUND" + chr(10),
+            stderr="",
+        )
+
+    monkeypatch.setattr(repository_malware.subprocess, "run", report_clamav_limit)
+    scan = ScannerOrchestrator(timeout_seconds=10).scan(repository)
+    report = build_unified_report(scan)
+
+    assert scan["inventory"]["coverage_complete"] is True
+    assert scan["malware"]["status"] == "incomplete"
+    assert scan["malware"]["coverage_complete"] is False
+    assert scan["malware"]["reason_code"] == "scanner_limit"
+    assert scan["malware"]["clamav_exit_status"] == 1
+    assert scan["malware"]["skipped_entry_details"][0]["reason"] == "clamav_scan_limit"
+    assert scan["security"]["coverage_complete"] is True
+    assert report["malware_diagnostic"]["reason_code"] == "scanner_limit"
+    assert wrapper_scanners._scanner_reason_code({
+        "coverage_complete": False,
+        "skipped_entry_details": [{
+            "path": "large.bin", "reason": "individual_file_size_limit",
+        }],
+    }) == "size_limit"
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "repository inspection is incomplete "
+        "(inventory=complete; malware=scanner_limit; security=complete)"
+    )
+
+
 def test_generated_python_cache_exclusions_do_not_block_wrapper_scan(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     cache = repo / "src" / "__pycache__"
@@ -568,7 +636,32 @@ def test_stage_reason_codes_propagate_without_exposing_scanner_details():
     assert "hidden-value" not in reason
 
 
-def test_report_exposes_bounded_clamav_limit_skip_diagnostics_without_output():
+@pytest.mark.parametrize(
+    ("skip_reason", "expected_code"),
+    [
+        ("individual_file_size_limit", "size_limit"),
+        ("total_size_limit", "size_limit"),
+        ("copy_size_limit", "size_limit"),
+        ("read_size_limit", "size_limit"),
+        ("invalid_file_size", "size_limit"),
+        ("clamav_scan_limit", "scanner_limit"),
+        ("file_changed_or_limit_reached", "filesystem_error"),
+    ],
+)
+def test_malware_skip_reason_codes_keep_size_and_generic_scanner_limits_distinct(
+    skip_reason, expected_code,
+):
+    assert wrapper_scanners._scanner_reason_code({
+        "coverage_complete": False,
+        "status": "incomplete",
+        "skipped_entry_details": [{"path": "input.bin", "reason": skip_reason}],
+    }) == expected_code
+
+
+def test_report_exposes_bounded_clamav_limit_skip_diagnostics_without_output(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
     scan = {
         "coverage_complete": False,
         "malware": {
@@ -577,7 +670,11 @@ def test_report_exposes_bounded_clamav_limit_skip_diagnostics_without_output():
             "limitations": ["ClamAV reported content that exceeded a scan limit."],
             "skipped_entry_details": [
                 {"path": "archive/data.zip", "reason": "clamav_scan_limit",
-                 "alert_code": "heuristics_limits_exceeded"},
+                 "alert_code": "heuristics_limits_exceeded", "size_bytes": 12345},
+                {"path": "large.bin", "reason": "individual_file_size_limit",
+                 "size_bytes": 52428801},
+                {"path": "bad-size.bin", "reason": "total_size_limit",
+                 "size_bytes": True},
                 {"path": "../outside", "reason": "clamav_scan_limit"},
                 {"path": "source.py", "reason": "unknown_reason"},
                 {"path": "x" * 513, "reason": "clamav_scan_limit"},
@@ -592,12 +689,425 @@ def test_report_exposes_bounded_clamav_limit_skip_diagnostics_without_output():
 
     assert report["malware_skip_diagnostics"] == [
         {"path": "archive/data.zip", "reason": "clamav_scan_limit",
-         "alert_code": "heuristics_limits_exceeded"},
+         "alert_code": "heuristics_limits_exceeded", "size_bytes": 12345},
+        {"path": "large.bin", "reason": "individual_file_size_limit",
+         "size_bytes": 52428801},
+        {"path": "bad-size.bin", "reason": "total_size_limit"},
     ]
     assert report["scanner_status"]["malware"]["coverage_complete"] is False
     rendered = render_json(report)
     assert "raw scanner detail" not in rendered
     assert "raw_output" not in rendered
+    assert "size_bytes" in rendered
+    assert "raw scanner detail" not in render_terminal(report)
+
+
+def test_incomplete_malware_diagnostic_preserves_bounded_scanner_evidence(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    errors = [f"ClamAV diagnostic {index}" for index in range(10)]
+    limitations = [f"coverage limitation {index}" for index in range(9)]
+    scan = {
+        "coverage_complete": False,
+        "malware": {
+            "status": "incomplete",
+            "reason_code": "size_limit",
+            "coverage_complete": False,
+            "errors": errors,
+            "limitations": limitations,
+            "skipped_entry_details": [
+                {"path": "archive/data.zip", "reason": "clamav_scan_limit",
+                 "alert_code": "heuristics_limits_exceeded", "size_bytes": 12345},
+                {"path": "../unsafe", "reason": "individual_file_size_limit"},
+                {"path": "assets/bad.zip", "reason": "clamav_scan_limit", "alert_code": []},
+                {"path": "assets/\u202eaway.bin", "reason": "clamav_scan_limit"},
+            ],
+            "skipped_entry_details_omitted": 4,
+            "clamav_exit_status": 1,
+            "raw_output": "must never be reported",
+        },
+        "inventory": {"status": "completed", "coverage_complete": True},
+        "security": {"status": "completed", "coverage_complete": True},
+    }
+
+    report = build_unified_report(scan)
+    diagnostic = report["malware_diagnostic"]
+
+    assert diagnostic == {
+        "status": "incomplete",
+        "reason_code": "size_limit",
+        "coverage_complete": False,
+        "errors": errors[:8],
+        "errors_omitted": 2,
+        "errors_truncated": 0,
+        "limitations": limitations[:8],
+        "limitations_omitted": 1,
+        "limitations_truncated": 0,
+        "skipped_entry_details": [{
+            "path": "archive/data.zip", "reason": "clamav_scan_limit",
+            "alert_code": "heuristics_limits_exceeded", "size_bytes": 12345,
+        }, {"path": "assets/bad.zip", "reason": "clamav_scan_limit"}],
+        "skipped_entry_details_omitted": 4,
+        "skipped_entry_details_report_omitted": 2,
+        "clamav_exit_status": 1,
+    }
+    rendered = render_json(report)
+    assert "must never be reported" not in rendered
+    assert "../unsafe" not in rendered
+    assert "malware_diagnostic" in rendered
+
+
+def test_incomplete_malware_diagnostic_bounds_messages_and_clamav_exit_status(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "status": "incomplete", "coverage_complete": False,
+            "errors": ["x" * 1200], "limitations": [],
+            "clamav_exit_status": 9999,
+        },
+    })
+    diagnostic = report["malware_diagnostic"]
+    assert diagnostic["errors"] == ["x" * 1024]
+    assert diagnostic["errors_truncated"] == 1
+    assert diagnostic["clamav_exit_status"] is None
+
+
+def test_incomplete_malware_diagnostic_scrubs_paths_secrets_and_controls(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "status": "error", "coverage_complete": False,
+            "errors": [
+                "Could not read /private/repository/secret.bin: password=hunter2 from nested/private.bin",
+                "ClamAV warning\x1b[31m",
+            ],
+        },
+    })
+    rendered = render_json(report)
+    message = report["malware_diagnostic"]["errors"][0]
+
+    assert "/private/repository" not in rendered
+    assert "nested/private.bin" not in rendered
+    assert "hunter2" not in rendered
+    assert "\x1b" not in rendered
+    assert "\\u001b" in report["malware_diagnostic"]["errors"][1]
+    assert "[absolute path]" in message
+
+
+def test_incomplete_malware_diagnostic_preserves_staging_size_limit(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "status": "incomplete", "reason_code": "size_limit",
+            "coverage_complete": False,
+            "errors": [],
+            "limitations": ["A repository file exceeded the individual file-size limit."],
+            "skipped_entry_details": [{
+                "path": "assets/large.dat", "reason": "individual_file_size_limit",
+                "size_bytes": 52_428_801,
+            }],
+            "skipped_entry_details_omitted": 0,
+            "clamav_exit_status": 0,
+        },
+    })
+
+    assert report["malware_diagnostic"] == {
+        "status": "incomplete",
+        "reason_code": "size_limit",
+        "coverage_complete": False,
+        "errors": [],
+        "errors_omitted": 0,
+        "errors_truncated": 0,
+        "limitations": ["A repository file exceeded the individual file-size limit."],
+        "limitations_omitted": 0,
+        "limitations_truncated": 0,
+        "skipped_entry_details": [{
+            "path": "assets/large.dat", "reason": "individual_file_size_limit",
+            "size_bytes": 52_428_801,
+        }],
+        "skipped_entry_details_omitted": 0,
+        "skipped_entry_details_report_omitted": 0,
+        "clamav_exit_status": 0,
+    }
+
+
+def test_incomplete_malware_diagnostic_preserves_total_size_limit(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "status": "incomplete", "reason_code": "size_limit",
+            "coverage_complete": False,
+            "limitations": ["Repository malware total-size limit reached."],
+            "skipped_entry_details": [{
+                "path": "data/second.bin", "reason": "total_size_limit", "size_bytes": 2,
+            }],
+        },
+    })
+
+    diagnostic = report["malware_diagnostic"]
+    assert diagnostic["coverage_complete"] is False
+    assert diagnostic["reason_code"] == "size_limit"
+    assert diagnostic["limitations"] == ["Repository malware total-size limit reached."]
+    assert diagnostic["skipped_entry_details"] == [{
+        "path": "data/second.bin", "reason": "total_size_limit", "size_bytes": 2,
+    }]
+    assert diagnostic["clamav_exit_status"] is None
+
+
+def test_malware_diagnostic_skip_cap_and_counts_are_exact(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    skipped = [
+        {"path": f"assets/{index}.bin", "reason": "individual_file_size_limit", "size_bytes": index}
+        for index in range(10)
+    ]
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "status": "incomplete", "coverage_complete": False,
+            "skipped_entry_details": skipped,
+            "skipped_entry_details_omitted": 3,
+        },
+    })
+
+    diagnostic = report["malware_diagnostic"]
+    assert diagnostic["skipped_entry_details"] == skipped[:8]
+    assert diagnostic["skipped_entry_details_omitted"] == 3
+    assert diagnostic["skipped_entry_details_report_omitted"] == 2
+
+
+def test_malware_diagnostic_only_marks_incomplete_repository_scans(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    complete = build_unified_report({
+        "coverage_complete": True,
+        "malware": {"status": "no_detection", "coverage_complete": True},
+        "inventory": {"status": "completed", "coverage_complete": True},
+        "security": {"status": "completed", "coverage_complete": True},
+    })
+    incomplete_elsewhere = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "status": "no_detection", "reason_code": "complete",
+            "coverage_complete": True, "clamav_exit_status": 0,
+        },
+        "inventory": {"status": "incomplete", "coverage_complete": False},
+        "security": {"status": "completed", "coverage_complete": True},
+    })
+
+    assert complete["malware_diagnostic"] is None
+    assert incomplete_elsewhere["malware_diagnostic"]["status"] == "no_detection"
+    assert incomplete_elsewhere["malware_diagnostic"]["reason_code"] == "complete"
+    assert incomplete_elsewhere["malware_diagnostic"]["coverage_complete"] is True
+    assert incomplete_elsewhere["malware_diagnostic"]["clamav_exit_status"] == 0
+
+
+@pytest.mark.parametrize("skip_reason", sorted(SAFE_MALWARE_SKIP_REASONS))
+def test_each_allowlisted_malware_skip_reason_survives_json_terminal_and_blocks(
+    monkeypatch, skip_reason,
+):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    skipped = {"path": "nested/input.bin", "reason": skip_reason}
+    if skip_reason == "clamav_scan_limit":
+        skipped["alert_code"] = "heuristics_limits_exceeded"
+    scan = {
+        "coverage_complete": False,
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "a" * 64,
+        "inventory": {"status": "completed", "coverage_complete": True},
+        "malware": {
+            "status": "incomplete", "coverage_complete": False,
+            "reason_code": wrapper_scanners._scanner_reason_code({
+                "coverage_complete": False,
+                "status": "incomplete",
+                "skipped_entry_details": [skipped],
+            }),
+            "skipped_entry_details": [skipped],
+            "clamav_exit_status": 1 if skip_reason == "clamav_scan_limit" else None,
+        },
+        "security": {"status": "completed", "coverage_complete": True},
+    }
+    report = build_unified_report(scan)
+    json_text = render_json(report)
+    terminal_text = render_terminal(report)
+
+    expected_reason = scan["malware"]["reason_code"]
+    assert expected_reason in SAFE_SCANNER_REASON_CODES
+    assert report["malware_diagnostic"]["skipped_entry_details"] == [skipped]
+    assert f'"reason": "{skip_reason}"' in json_text
+    assert f"nested/input.bin: {skip_reason}" in terminal_text
+    assert report["malware_diagnostic"]["coverage_complete"] is False
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "repository inspection is incomplete "
+        f"(inventory=complete; malware={expected_reason}; security=complete)"
+    )
+
+
+@pytest.mark.parametrize("reason_code", sorted(SAFE_SCANNER_REASON_CODES))
+def test_each_safe_malware_incomplete_reason_survives_reports_and_blocks(
+    monkeypatch, reason_code,
+):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "a" * 64,
+        "inventory": {"status": "completed", "coverage_complete": True},
+        "malware": {
+            "status": "error", "coverage_complete": False,
+            "reason_code": reason_code,
+            "errors": ["bounded scanner error"],
+        },
+        "security": {"status": "completed", "coverage_complete": True},
+    })
+
+    assert report["malware_diagnostic"]["reason_code"] == reason_code
+    assert f'"reason_code": "{reason_code}"' in render_json(report)
+    assert f"reason={reason_code}; coverage=incomplete" in render_terminal(report)
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "repository inspection is incomplete "
+        f"(inventory=complete; malware={reason_code}; security=complete)"
+    )
+
+
+def test_terminal_report_displays_bounded_malware_diagnostics_safely(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "a" * 64,
+        "inventory": {"status": "completed", "coverage_complete": True},
+        "malware": {
+            "status": "incomplete", "coverage_complete": False,
+            "reason_code": "scanner_limit",
+            "errors": [
+                "ClamAV failed at /private/repo/file.zip: token=hidden-token " + "x" * 1100,
+                *(f"scanner error {index}" for index in range(9)),
+            ],
+            "limitations": [
+                "Limit reached in /private/repo/archive.zip",
+                *(f"scan limitation {index}" for index in range(8)),
+            ],
+            "skipped_entry_details": [{
+                "path": "archive.zip", "reason": "clamav_scan_limit",
+                "alert_code": "heuristics_limits_exceeded",
+            }],
+            "skipped_entry_details_omitted": 2,
+            "clamav_exit_status": 1,
+        },
+        "security": {"status": "completed", "coverage_complete": True},
+    })
+
+    rendered = render_terminal(report)
+
+    assert "status=incomplete; reason=scanner_limit; coverage=incomplete" in rendered
+    assert "ClamAV exit status: 1" in rendered
+    assert "Malware scan error: ClamAV failed at [absolute path]: [REDACTED]" in rendered
+    assert "Malware scan limitation: Limit reached in [absolute path]" in rendered
+    assert "Malware scan errors omitted: 2" in rendered
+    assert "Malware scan errors truncated: 1" in rendered
+    assert "Malware scan limitations omitted: 1" in rendered
+    assert "Malware skip details scanner omitted: 2" in rendered
+    assert "archive.zip: clamav_scan_limit (heuristics_limits_exceeded)" in rendered
+    assert "/private/repo" not in rendered
+    assert "hidden-token" not in rendered
+
+
+def test_complete_scan_omits_malware_diagnostic_and_skip_details(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": True,
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "a" * 64,
+        "inventory": {"status": "completed", "coverage_complete": True},
+        "malware": {
+            "status": "no_detection", "coverage_complete": True,
+            "skipped_entry_details": [{
+                "path": "stale.bin", "reason": "individual_file_size_limit",
+            }],
+            "clamav_exit_status": 0,
+        },
+        "security": {"status": "completed", "coverage_complete": True},
+    })
+
+    assert report["malware_diagnostic"] is None
+    assert report["malware_skip_diagnostics"] == []
+    rendered = render_terminal(report)
+    assert "Malware scan diagnostic:" not in rendered
+    assert "Malware skip diagnostics:" not in rendered
+
+
+def test_terminal_report_renders_safe_skip_reason_and_size(monkeypatch):
+    import scanner.signature_info as signature_module
+
+    monkeypatch.setattr(signature_module, "signature_info", lambda: {})
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {
+            "coverage_complete": False,
+            "skipped_entry_details": [{
+                "path": "nested/large.bin", "reason": "individual_file_size_limit",
+                "size_bytes": 50000001,
+            }],
+        },
+    })
+    rendered = render_terminal(report)
+    assert "nested/large.bin: individual_file_size_limit; observed size: 50000001 bytes" in rendered
+    from main import _render_repository_malware_text
+    direct_rendered = _render_repository_malware_text({
+        "skipped_entry_details": [{
+            "path": "nested/large.bin", "reason": "individual_file_size_limit",
+            "size_bytes": 50000001,
+        }],
+    })
+    assert "nested/large.bin: individual_file_size_limit; observed size: 50000001 bytes" in direct_rendered
+
+
+def test_report_drops_unrecognized_or_oversized_skip_size():
+    report = build_unified_report({
+        "coverage_complete": False,
+        "malware": {"skipped_entry_details": [
+            {"path": "ordinary.bin", "reason": "individual_file_size_limit", "size_bytes": 52_428_801},
+            {"path": "limit.bin", "reason": "total_size_limit", "size_bytes": MAX_REPORTED_SKIP_SIZE_BYTES},
+            {"path": "over-limit.bin", "reason": "copy_size_limit", "size_bytes": MAX_REPORTED_SKIP_SIZE_BYTES + 1},
+            {"path": "negative.bin", "reason": "file_changed_or_limit_reached", "size_bytes": -1},
+            {"path": "bool.bin", "reason": "clamav_scan_limit", "size_bytes": True},
+            {"path": "float.bin", "reason": "total_size_limit", "size_bytes": 1.5},
+            {"path": "string.bin", "reason": "copy_size_limit", "size_bytes": "123"},
+        ]},
+    })
+    assert report["malware_skip_diagnostics"] == [
+        {"path": "ordinary.bin", "reason": "individual_file_size_limit", "size_bytes": 52_428_801},
+        {"path": "limit.bin", "reason": "total_size_limit", "size_bytes": MAX_REPORTED_SKIP_SIZE_BYTES},
+        {"path": "over-limit.bin", "reason": "copy_size_limit"},
+        {"path": "negative.bin", "reason": "file_changed_or_limit_reached"},
+        {"path": "bool.bin", "reason": "clamav_scan_limit"},
+        {"path": "float.bin", "reason": "total_size_limit"},
+        {"path": "string.bin", "reason": "copy_size_limit"},
+    ]
 
 
 def test_report_drops_unrecognized_clamav_alert_code():
@@ -723,6 +1233,7 @@ def test_severity_json_and_secret_redaction(tmp_path):
     assert "[REDACTED]" in json.dumps(report)
     assert "hunter2" not in json.dumps(report)
     assert json.loads(render_json(report))["repository_content_hash"] == "abc"
+    assert report["security_findings"][0]["context"] == "repository-file"
 
 
 def test_static_finding_match_metadata_reaches_report_without_matched_text():

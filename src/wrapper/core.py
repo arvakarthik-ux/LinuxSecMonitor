@@ -931,10 +931,11 @@ class CommandWrapper:
             )
         if report.get("repository_changed_during_scan") is True:
             return "repository changed during scanning"
-        if CommandWrapper._git_hook_config_block_reason(report):
+        hook_diagnostic = CommandWrapper._git_hook_config_diagnostic(report)
+        if hook_diagnostic is not None:
             return (
-                "Git hook configuration coverage is unresolved "
-                "(git_hooks=git_hook_unresolved)"
+                "Git hook configuration "
+                + hook_diagnostic
             )
         scanner_status = report.get("scanner_status")
         if not isinstance(scanner_status, dict):
@@ -942,7 +943,7 @@ class CommandWrapper:
         allowed_codes = {
             "timeout", "scanner_error", "invalid_result", "incomplete_coverage",
             "repository_changed", "snapshot_error", "scan_lock_error", "file_limit",
-            "entry_limit", "size_limit", "time_limit", "filesystem_read_error",
+            "entry_limit", "size_limit", "scanner_limit", "time_limit", "filesystem_read_error",
             "filesystem_error",
         }
         for name in ("inventory", "malware", "security"):
@@ -1082,7 +1083,7 @@ class CommandWrapper:
         if report.get("coverage_complete") is not True:
             allowed = {"timeout", "scanner_error", "invalid_result", "incomplete_coverage",
                        "repository_changed", "snapshot_error", "scan_lock_error",
-                       "file_limit", "entry_limit", "size_limit", "time_limit",
+                       "file_limit", "entry_limit", "size_limit", "scanner_limit", "time_limit",
                        "filesystem_read_error", "filesystem_error", "missing_result"}
             status = report.get("scanner_status")
             stages = []
@@ -1099,26 +1100,56 @@ class CommandWrapper:
                     stages.append(f"{name}={code}")
             if not stages:
                 stages = ["scan=incomplete_coverage"]
-            if CommandWrapper._git_hook_config_block_reason(report):
-                stages.append("git_hooks=git_hook_unresolved")
+            hook_diagnostic = CommandWrapper._git_hook_config_diagnostic(report)
+            if hook_diagnostic is not None:
+                stages.append("git_hooks=" + hook_diagnostic)
             return "repository inspection is incomplete (" + "; ".join(stages) + ")"
-        if CommandWrapper._git_hook_config_block_reason(report):
+        hook_diagnostic = CommandWrapper._git_hook_config_diagnostic(report)
+        if hook_diagnostic is not None:
             return (
-                "Git hook configuration coverage is unresolved "
-                "(git_hooks=git_hook_unresolved)"
+                "Git hook configuration "
+                + hook_diagnostic
             )
         return None
 
     @staticmethod
     def _git_hook_config_block_reason(report: dict[str, object]) -> bool:
         """Whether effective hook configuration was not fully established."""
-        fingerprint = report.get("git_hook_config_fingerprint")
-        return not (
-            report.get("git_hook_config_coverage") == "complete"
-            and isinstance(fingerprint, str)
-            and len(fingerprint) == 64
-            and all(character in "0123456789abcdef" for character in fingerprint)
+        return CommandWrapper._git_hook_config_diagnostic(report) is not None
+
+    @staticmethod
+    def _git_hook_config_diagnostic(report: dict[str, object]) -> Optional[str]:
+        """Return a bounded explanation when hook coverage cannot be trusted."""
+        from .report import SAFE_GIT_HOOK_REASON_CODES
+
+        reason = report.get("git_hook_config_reason_code")
+        reason_suffix = (
+            f" (reason={reason})"
+            if isinstance(reason, str)
+            and reason in SAFE_GIT_HOOK_REASON_CODES
+            and reason != "complete"
+            else ""
         )
+        coverage = report.get("git_hook_config_coverage")
+        if coverage is None:
+            return "coverage status is missing" + reason_suffix
+        if not isinstance(coverage, str):
+            return "coverage status is invalid" + reason_suffix
+        if coverage != "complete":
+            if coverage in {"incomplete", "unavailable", "local_only", "not_applicable"}:
+                return "coverage is incomplete" + reason_suffix
+            return "coverage status is invalid" + reason_suffix
+
+        fingerprint = report.get("git_hook_config_fingerprint")
+        if fingerprint is None:
+            return "fingerprint is missing" + reason_suffix
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(character not in "0123456789abcdef" for character in fingerprint)
+        ):
+            return "fingerprint is invalid" + reason_suffix
+        return None
 
     @staticmethod
     def _hook_report_current(

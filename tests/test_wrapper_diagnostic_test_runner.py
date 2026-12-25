@@ -12,6 +12,7 @@ def test_runner_selects_only_fixed_diagnostic_nodes_from_approved_files():
     expected = (
         "tests/test_repository_malware_scanner.py::test_repository_workspace_cleanup_failure_does_not_mask_interrupt",
         "tests/test_repository_malware_scanner.py::test_limit_alert_records_only_mapped_path_and_fixed_alert_code",
+        "tests/test_repository_malware_scanner.py::test_size_limit_skip_reports_only_exact_practical_sizes",
         "tests/test_repository_security_scanner.py::test_python_dynamic_execution_rule_matches_calls_but_not_re_compile",
         "tests/test_repository_security_scanner.py::test_credential_secret_rule_requires_command_word_boundary",
         "tests/test_repository_security_scanner.py::test_valid_git_config_keys_and_quoted_subsections_remain_assessable",
@@ -26,6 +27,8 @@ def test_runner_selects_only_fixed_diagnostic_nodes_from_approved_files():
         "tests/test_wrapper_scanner_integration.py::test_report_preserves_verified_hook_coverage_separately",
         "tests/test_wrapper_scanner_integration.py::test_stage_reason_codes_propagate_without_exposing_scanner_details",
         "tests/test_wrapper_scanner_integration.py::test_report_exposes_bounded_clamav_limit_skip_diagnostics_without_output",
+        "tests/test_wrapper_scanner_integration.py::test_terminal_report_renders_safe_skip_reason_and_size",
+        "tests/test_wrapper_scanner_integration.py::test_report_drops_unrecognized_or_oversized_skip_size",
         "tests/test_wrapper_scanner_integration.py::test_diagnostic_review_includes_generated_paths_only_for_its_security_stage",
         "tests/test_wrapper_scanner_integration.py::test_unavailable_hook_reason_is_fixed_and_reported_without_changing_coverage",
         "tests/test_wrapper_scanner_integration.py::test_hook_syntax_diagnostics_identify_each_config_source_category",
@@ -35,6 +38,11 @@ def test_runner_selects_only_fixed_diagnostic_nodes_from_approved_files():
         "tests/test_wrapper_core.py::test_incomplete_inspection_reason_uses_only_bounded_stage_codes",
         "tests/test_wrapper_core.py::test_clone_inconsistent_stage_errors_use_fixed_code_only",
         "tests/test_wrapper_core.py::test_git_hook_coverage_is_required_for_wrapper_approval",
+        "tests/test_wrapper_core.py::test_git_hook_failure_reason_is_reported_without_changing_fail_closed_gate",
+        "tests/test_wrapper_core.py::test_unknown_git_hook_reason_is_not_echoed",
+        "tests/test_wrapper_core.py::test_git_hook_fingerprint_errors_are_specific_and_fail_closed",
+        "tests/test_wrapper_core.py::test_missing_git_hook_fingerprint_key_is_fail_closed",
+        "tests/test_wrapper_core.py::test_complete_git_hook_coverage_requires_valid_lowercase_sha256",
         "tests/test_wrapper_core.py::test_fresh_repository_review_launches_once_with_validated_venv",
     )
     assert validate_arguments(()) == expected

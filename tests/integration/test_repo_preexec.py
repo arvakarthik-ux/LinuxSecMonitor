@@ -21,6 +21,21 @@ def _assessment(**values):
     return SimpleNamespace(to_dict=lambda: dict(values))
 
 
+def _run_main_with_fresh_signatures(args, **kwargs):
+    """Run the CLI with deterministic, fresh ClamAV signature metadata."""
+    main_path = Path(__file__).parents[2] / "main.py"
+    argv = [str(main_path), *(str(value) for value in args)]
+    code = (
+        "import json,runpy,sys; "
+        "import scanner.signature_info as metadata; "
+        "metadata.signature_info=lambda: {'age_days': 0}; "
+        f"sys.argv=json.loads({json.dumps(json.dumps(argv))}); "
+        f"runpy.run_path({json.dumps(str(main_path))}, run_name='__main__')"
+    )
+    import subprocess
+    return subprocess.run([sys.executable, "-B", "-c", code], **kwargs)
+
+
 class _Terminal:
     def __init__(self, answer):
         self.answer = answer
@@ -546,9 +561,7 @@ def test_cli_safe_run_blocked_incomplete(tmp_path):
     repo = _create_normal_repo(tmp_path)
     marker = tmp_path / "cli_marker.txt"
 
-    import subprocess
-    result = subprocess.run([
-        sys.executable, "-B", str(Path(__file__).parents[2] / "main.py"),
+    result = _run_main_with_fresh_signatures([
         "--safe-run", str(repo),
         "--",
         sys.executable, "-c", f"from pathlib import Path; Path({json.dumps(str(marker))}).touch()"
@@ -567,9 +580,7 @@ def test_cli_safe_run_cancellation(tmp_path):
     repo = _create_normal_repo(tmp_path)
     marker = tmp_path / "cli_marker.txt"
 
-    import subprocess
-    result = subprocess.run([
-        sys.executable, "-B", str(Path(__file__).parents[2] / "main.py"),
+    result = _run_main_with_fresh_signatures([
         "--safe-run", str(repo),
         "--",
         sys.executable, "-c", f"from pathlib import Path; Path({json.dumps(str(marker))}).touch()"
@@ -587,9 +598,7 @@ def test_cli_safe_run_json_output(tmp_path):
     marker = tmp_path / "cli_marker.txt"
     output_file = tmp_path / "output.json"
 
-    import subprocess
-    result = subprocess.run([
-        sys.executable, "-B", str(Path(__file__).parents[2] / "main.py"),
+    result = _run_main_with_fresh_signatures([
         "--safe-run", str(repo),
         "--json",
         "--output", str(output_file),

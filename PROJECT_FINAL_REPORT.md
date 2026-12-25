@@ -2,6 +2,11 @@
 
 Date: 2026-10-28
 
+**Current platform scope (2026-12-25):** This report is a historical
+engineering record. LinuxSecMonitor's only officially supported operating
+system is now Kali Linux. Debian/Ubuntu references below describe compatibility
+code or historical plans and are not current support commitments.
+
 ## Repository and release state
 
 - Repository: /home/kali/LinuxSecMonitor; origin points to https://github.com/arvakarthik-ux/LinuxSecMonitor.git.
@@ -278,9 +283,11 @@ This follow-up records a focused review of the current APT hook and an attempted
 ## Development continuation: package vulnerability reports
 
 The project checklist is now maintained in `PROJECT_COMPLETION_CHECKLIST.md`.
-Current status remains **PARTIALLY READY**: offline implementation work can
-continue, but APT cancellation/approval and supported Debian/Ubuntu runtime
-behavior remain unverified, so the project is not ready for broader deployment.
+Historical status at the time of this report was **PARTIALLY READY**: offline
+implementation work could continue while APT cancellation/approval and
+Debian/Ubuntu runtime behavior were pending. This statement records the former
+cross-distribution scope and is superseded by the current Kali-only release
+status in README.md.
 
 This continuation connected the existing distribution-aware OSV assessor to
 manual `.deb` workflows:
@@ -597,7 +604,8 @@ the narrative record in `PROJECT_AUDIT.md` and `PROJECT_COMPLETION_CHECKLIST.md`
    overlays and record prompts, status diffs, markers, and `strace` evidence.
 2. Exercise actual lifecycle install/disable/enable/uninstall and interrupted
    recovery inside that guest; inspect ownership, permissions, and hook order.
-3. Run GitHub Actions and validate supported Debian/Ubuntu runtime behavior.
+3. Historical follow-up, outside current release scope: run GitHub Actions and
+   validate Debian/Ubuntu compatibility behavior.
 
 ### Latest verification addendum (2026-10-29)
 
@@ -711,7 +719,8 @@ the README prerequisites, and a clean snapshot for each scenario.
 
 ### Kali primary-target update (2026-10-29)
 
-Kali Linux is now identified as the primary supported target. OS detection,
+Kali Linux is the only officially supported target in the current release
+scope. OS detection,
 `dpkg-query` inventory, diagnostics, `.deb` inspection, ClamAV reporting, and
 the APT hook/lifecycle implementation support Kali's Debian package format;
 these paths have unit coverage but have **not** been verified end to end in a

@@ -38,26 +38,36 @@ def _run_with_keys(
             remember_hashes=remember_hashes,
         )
         worker.join(2)
-        return result, termios.tcgetattr(slave), original
+        captured = bytearray()
+        while select.select([master], [], [], 0)[0]:
+            captured.extend(os.read(master, 65536))
+        return result, termios.tcgetattr(slave), original, captured.decode("utf-8", "replace")
     finally:
         terminal.close()
         os.close(master)
 
 
 def test_menu_uses_arrow_navigation_and_restores_terminal():
-    result, restored, original = _run_with_keys(b"\x1b[B\r")
+    result, restored, original, output = _run_with_keys(b"\x1b[B\x1b[A\r")
     assert result.action == "continue"
     assert restored == original
+    assert "> CONTINUE" in output
 
 
-def test_menu_exposes_nested_remember_confirmation_without_adding_a_third_choice():
+def test_menu_displays_three_separate_choices():
+    result, _, _, output = _run_with_keys(b"\r")
+    assert result.action == "continue"
+    assert "> CONTINUE\n  STOP\n  DELETE CLONED REPOSITORY" in output
+
+
+def test_menu_exposes_nested_remember_confirmation():
     master, slave = pty.openpty()
     terminal = os.fdopen(slave, "r+b", buffering=0)
     original = termios.tcgetattr(slave)
 
     def send():
         time.sleep(0.05)
-        os.write(master, b"\x1b[B\r")
+        os.write(master, b"\r")
         # Wait for the exact nested prompt so scheduler delays cannot make
         # the confirmation arrive while the menu is still in raw mode.
         observed = bytearray()
@@ -86,8 +96,8 @@ def test_menu_exposes_nested_remember_confirmation_without_adding_a_third_choice
 
 
 def test_nested_remember_prompt_obeys_the_menu_deadline():
-    result, restored, original = _run_with_keys(
-        (b"\x1b[B\r", b""), remember_hashes=["sha256:" + "a" * 64],
+    result, restored, original, _ = _run_with_keys(
+        (b"\r", b""), remember_hashes=["sha256:" + "a" * 64],
         timeout=0.25,
     )
     assert result.action == "continue"
@@ -96,9 +106,10 @@ def test_nested_remember_prompt_obeys_the_menu_deadline():
 
 
 def test_disabled_continue_cannot_be_selected():
-    result, restored, original = _run_with_keys(b"\x1b[B\r\x1b[A\r", enabled=False)
+    result, restored, original, output = _run_with_keys(b"\r\x1b[B\r", enabled=False)
     assert result.action == "stop"
     assert restored == original
+    assert "CONTINUE (disabled)" in output
 
 
 def test_non_tty_fails_closed():
@@ -134,16 +145,22 @@ def test_terminal_eof_fails_closed():
         terminal.close()
 
 
-def test_stop_delete_requires_confirmation():
+def test_delete_requires_exact_confirmation():
     deleted = []
-    result, _, _ = _run_with_keys((b"\r", b"NO\n"), delete=lambda: deleted.append(True) or True)
+    result, _, _, _ = _run_with_keys(
+        (b"\x1b[B\x1b[B\r", b"NO\n"),
+        delete=lambda: deleted.append(True) or True,
+    )
     assert result.action == "stop"
     assert deleted == []
 
 
-def test_stop_delete_calls_validated_operation_callback_after_confirmation():
+def test_delete_calls_validated_operation_callback_after_confirmation():
     deleted = []
-    result, _, _ = _run_with_keys((b"\r", b"DELETE\n"), delete=lambda: deleted.append(True) or True)
+    result, _, _, _ = _run_with_keys(
+        (b"\x1b[B\x1b[B\r", b"DELETE\n"),
+        delete=lambda: deleted.append(True) or True,
+    )
     assert result.action == "stop"
     assert deleted == [True]
 
@@ -152,9 +169,51 @@ def test_deletion_callback_failure_refuses_deletion():
     def fail_delete():
         raise OSError("identity changed")
 
-    result, _, _ = _run_with_keys((b"\r", b"DELETE\n"), delete=fail_delete)
+    result, _, _, _ = _run_with_keys(
+        (b"\x1b[B\x1b[B\r", b"DELETE\n"), delete=fail_delete,
+    )
     assert result.action == "stop"
     assert result.reason == "safe deletion validation failed"
+
+
+def test_stop_preserves_clone_and_does_not_call_delete(tmp_path):
+    import shutil
+
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    marker = clone / "README"
+    marker.write_text("disposable clone\n", encoding="utf-8")
+
+    result, _, _, _ = _run_with_keys(
+        b"\x1b[B\r", delete=lambda: shutil.rmtree(clone) is None,
+    )
+
+    assert result.action == "stop"
+    assert marker.read_text(encoding="utf-8") == "disposable clone\n"
+
+
+def test_delete_callback_removes_only_its_operation_owned_clone(tmp_path):
+    from scanner.safe_delete import capture_tree_identity, safe_remove_tree, tree_manifest
+
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (clone / "README").write_text("operation-owned\n", encoding="utf-8")
+    sibling = tmp_path / "keep.txt"
+    sibling.write_text("outside clone\n", encoding="utf-8")
+    identity = capture_tree_identity(clone)
+    manifest = tree_manifest(clone, identity)
+
+    def remove_owned_clone():
+        return tree_manifest(clone, identity) == manifest and safe_remove_tree(clone, identity)
+
+    result, _, _, _ = _run_with_keys(
+        (b"\x1b[B\x1b[B\r", b"DELETE\n"),
+        delete=remove_owned_clone,
+    )
+
+    assert result.action == "stop"
+    assert not clone.exists()
+    assert sibling.read_text(encoding="utf-8") == "outside clone\n"
 
 
 def test_terminal_write_failure_returns_blocked_and_restores_settings():

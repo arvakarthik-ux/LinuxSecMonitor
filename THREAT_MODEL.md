@@ -2,7 +2,7 @@
 
 ## Purpose
 
-LinuxSecMonitor reviews Debian-family packages and repository contents before selected installation or command-execution decisions. It combines scanner evidence, explicit user approval, and fail-closed handling of incomplete results. It is not a sandbox or a guarantee that software is safe.
+LinuxSecMonitor is developed and officially supported only on Kali Linux. It reviews local `.deb` packages and repository contents before selected installation or command-execution decisions. Debian and Ubuntu provider code is compatibility code, not a support commitment. The tool combines scanner evidence, explicit user approval, and fail-closed handling of incomplete results. It is not a sandbox or a guarantee that software is safe.
 
 ## In scope
 
@@ -23,7 +23,7 @@ LinuxSecMonitor reviews Debian-family packages and repository contents before se
 
 ## Assumptions
 
-- Users trust their configured Debian-family repositories and their operating system's APT keyring and signature-verification chain.
+- Kali users trust their configured APT repositories and the operating system's APT keyring and signature-verification chain.
 - Transport is protected by HTTPS where remote sources use HTTPS; HTTPS alone does not establish publisher identity without trusted signatures or keys.
 - ClamAV signatures are fetched through the configured trusted update service over HTTPS; the project timer schedules updates weekly but does not prove successful delivery or signature authenticity beyond that service's trust chain.
 - ClamAV engine and signature databases are installed and updated through a trusted distribution or ClamAV update path. The requested deployment may schedule weekly updates; that schedule does not prove every update succeeds.
@@ -59,8 +59,9 @@ LinuxSecMonitor reviews Debian-family packages and repository contents before se
 - ClamAV considers its database stale after seven days for scan coverage.
   Stale signatures produce an incomplete result and block approval; the weekly
   update timer does not prove that an update succeeded.
-- The supported targets for the opt-in package integrations are Kali, Debian,
-  and Ubuntu. Vulnerability matching is unavailable on Kali and must not apply
-  Debian/Ubuntu advisory results to Kali packages.
+- Kali Linux is the only supported target for opt-in package integrations.
+  Vulnerability matching is unavailable on Kali and must not apply Debian or
+  Ubuntu advisory results to Kali packages. Debian and Ubuntu deployment
+  behavior is not release-validated.
 - A scan cannot prevent later execution or network activity after installation or approval.
 - Safe deletion is permitted only for operation-owned files whose identity and containment can still be proven; uncertainty means deletion is refused.

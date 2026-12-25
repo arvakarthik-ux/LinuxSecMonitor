@@ -96,10 +96,11 @@ def test_complete_clean_review_is_reported_as_complete():
 
 
 def test_static_review_lead_requires_review_but_can_be_confirmed():
-    finding = {"rule_id": "test-lead"}
+    finding = {"rule_id": "test-lead", "context": "documentation"}
     report = _review(security_findings=[finding])
     assert report["review_status"] == "review_required"
     assert report["coverage_complete"] is True
+    assert report["repository_security_assessment"]["findings"] == [finding]
 
 
 @pytest.mark.parametrize(

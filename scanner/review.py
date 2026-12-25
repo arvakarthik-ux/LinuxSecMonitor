@@ -67,7 +67,7 @@ def interactive_review(
     remember_hashes: list[str] | None = None,
     timeout: float = 300.0,
 ) -> ReviewDecision:
-    """Render the common two-option menu and fail closed without a TTY.
+    """Render the common review menu and fail closed without a TTY.
 
     A supplied delete callback must independently validate its deletion scope.
     This module only asks for explicit confirmation before calling it.
@@ -129,15 +129,15 @@ def interactive_review(
         tty.setraw(fd)
         write("\nLinuxSecMonitor\n")
         write(f"Operation: {operation}\nTarget: {target}\n\n{report}\n")
-        options = ["STOP & DELETE", "CONTINUE"]
+        options = ["CONTINUE", "STOP", "DELETE CLONED REPOSITORY"]
         selected = 0
         deadline = time.monotonic() + max(0.1, timeout)
         while True:
             write("\n")
             for index, label in enumerate(options):
                 marker = ">" if selected == index else " "
-                suffix = " (disabled)" if index == 1 and not continue_enabled else ""
-                write(f"{marker} {index + 1}. {label}{suffix}\n")
+                suffix = " (disabled)" if index == 0 and not continue_enabled else ""
+                write(f"{marker} {label}{suffix}\n")
             if not continue_enabled and blocked_reason:
                 write(f"CONTINUE unavailable: {blocked_reason}\n")
             key = read_key(deadline)
@@ -146,9 +146,9 @@ def interactive_review(
             if key == "up":
                 selected = max(0, selected - 1)
             elif key == "down":
-                selected = min(1, selected + 1)
+                selected = min(len(options) - 1, selected + 1)
             elif key == "enter":
-                if selected == 1:
+                if selected == 0:
                     if not continue_enabled:
                         continue
                     remember = False
@@ -162,6 +162,8 @@ def interactive_review(
                         finally:
                             tty.setraw(fd)
                     return ReviewDecision("continue", remember=remember)
+                if selected == 1:
+                    return ReviewDecision("stop", "user stopped")
                 if delete is None:
                     write("No operation-scoped deletion can be guaranteed; nothing was deleted.\n")
                     return ReviewDecision("stop", "safe deletion unavailable")

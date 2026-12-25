@@ -3,7 +3,9 @@
 **Date:** 2026-10-31  
 **Auditor:** Senior Software Engineer / Linux Security Engineer / Python Developer / Code Auditor  
 **Project Version:** 0.1.0 (per pyproject.toml)  
-**Primary Target:** Kali Linux; Secondary: Debian, Ubuntu
+**Historical target scope (2026-10-31):** Kali primary; Debian/Ubuntu secondary.
+**Current target scope (2026-12-25):** Kali Linux only. Debian/Ubuntu references
+in this archived audit are compatibility context, not support commitments.
 
 ---
 

@@ -342,8 +342,11 @@ def _run_apt_with_decision(
                     if not apt_confirmation_sent and _APT_CONFIRM_PROMPT in output:
                         os.write(terminal_fd, b"y\n")
                         apt_confirmation_sent = True
-                    if not menu_sent and b"2. CONTINUE" in output:
-                        os.write(terminal_fd, b"\x1b[B\r")
+                    if not menu_sent and b"> CONTINUE" in output:
+                        if b"> CONTINUE (disabled)" in output:
+                            os.write(terminal_fd, b"\x1b[B\r")
+                        else:
+                            os.write(terminal_fd, b"\r")
                         menu_sent = True
                     if decision is not None and not decision_sent and _APT_PROMPT in output:
                         os.write(terminal_fd, decision.encode("ascii") + b"\n")

@@ -1,11 +1,35 @@
 # LinuxSecMonitor Completion Checklist
 
-Updated: 2026-10-29
+Updated: 2026-12-25; older evidence entries retain their original dates.
 
 This checklist records implementation and validation status from the current
 checkout. Status labels distinguish code from evidence: IMPLEMENTED, UNIT
 TESTED, INTEGRATION TESTED, VERIFIED ON TARGET OS, BLOCKED BY ENVIRONMENT, and
 NOT IMPLEMENTED. Unit tests alone do not establish real package-manager behavior.
+
+## Current Kali-only limited-core status — 2026-12-25
+
+Kali Linux is the only officially supported OS. The limited core CLI includes
+read-only host assessment and package inventory, local `.deb` inspection,
+repository inventory and malware/static review, and explicit `--safe-run`.
+Kali vulnerability assessment is `unsupported`; Debian/Ubuntu OSV code and
+historical execution records are compatibility/history only. APT integration
+is experimental, Git/GitHub wrappers are optional, and fresh protected Kali
+deployment/lifecycle is unverified. Debian-specific final-release G7 is NOT
+APPLICABLE, remains unchecked, and is not passed; its historical record stays
+below. This limited core CLI is ready for final sign-off without claiming
+protected deployment readiness. Older dated status entries below are retained
+as historical evidence and do not describe the current release verdict.
+
+Current host JSON inventory succeeded on Kali 2026.3 with **4,240 packages**
+and assessment `unsupported`. Current evidence: non-live suite **1,364 passed, 3 skipped, 9 deselected in
+131.94s**; Kali-focused suite **672 passed in 54.32s**; standalone runner
+**61 passed in 0.37s**. Host/doctor text and JSON checks passed. A temporary
+benign `.deb` had complete ClamAV coverage and `no_detection`; its command
+exited 1 because Kali vulnerability assessment is unsupported. A minimal
+repository scan exited 0 complete, and exact `RUN` approval completed
+`/usr/bin/true`. The full worktree scan correctly returned incomplete coverage
+for skipped symlinks/non-regular entries.
 
 ## Repository and verification baseline
 
@@ -36,19 +60,19 @@ NOT IMPLEMENTED. Unit tests alone do not establish real package-manager behavior
 
 | Area | Status | Present at inspection / changed | Evidence so far | Remaining work and risk |
 |---|---|---|---|---|
-| Linux host information and package inventory | PARTIAL | `scanner/system_info.py`, `scanner/package_scanner.py`; diagnostics added in `scanner/diagnostics.py` | 431-test offline suite; current-host `--doctor` evidence recorded in `PROJECT_FINAL_REPORT.md` | Verify actual supported Debian and Ubuntu releases; preserve distinction between unsupported, empty, and failed inventory. |
-| OSV vulnerability assessment | PARTIAL | Debian/Ubuntu assessment, bounded requests and Debian advisory cache in `scanner/vulnerability_assessment.py`; Kali explicitly unsupported; `.deb` CLI/manual-preinstall and APT hook now call the existing assessor | Current offline suite 434 passed/2 skipped; live-enabled suite 436 passed including two real OSV tests; APT aggregation/blocking behavior has mocked unit coverage; current Kali synthetic `.deb` reports unsupported | Debian/Ubuntu package CLI and APT runtime assessment still need actual distro validation. No claim of complete OSV coverage. |
-| `.deb` archive inspection | PARTIAL | `scanner/malware_scanner.py` captures binary and Debian source identity; `main.py` includes OSV in `--scan-deb` and `--preinstall-deb` | Focused package/CLI suite previously 123 passed; live Kali synthetic `.deb` scan reported ClamAV `no_detection`, OSV `unsupported`, exit 1; marker-script fixture remained absent | Debian/Ubuntu assessment needs actual distro runtime validation. Continue adversarial archive-path/size tests. |
-| APT pre-install hook | IMPLEMENTED; UNIT TESTED; Kali guest E2E BLOCKED | Protocol v3 parser, identity/path validation, fail-closed malware handling, transaction-level vulnerability assessment, package/action summary, exact `INSTALL` prompt; terminal opens before dropping to `_apt` and approval wait is bounded at 300 seconds | Focused APT/lifecycle tests pass; direct hook execution is not an APT transaction. Kali's unsupported vulnerability status is shown and remains distinct from a clean result. | Run clean approval, cancellation, incomplete denial, multi-archive, failure and hook-order scenarios in a disposable Kali guest; no Kali guest is available here. |
+| Kali host information and package inventory | SUPPORTED ON KALI; VERIFIED | `scanner/system_info.py`, `scanner/package_scanner.py`; diagnostics in `scanner/diagnostics.py` | Current Kali host/doctor text and JSON CLI checks exited 0; current focused suite includes system and package tests | Kali vulnerability assessment remains unsupported; preserve distinction between unsupported, empty, and failed inventory. |
+| OSV vulnerability assessment | KALI UNSUPPORTED; other providers compatibility only | Debian/Ubuntu assessment, bounded requests and Debian advisory cache remain in `scanner/vulnerability_assessment.py`; Kali is explicitly unsupported | Current Kali `.deb` CLI report states unsupported and exits 1; mocked provider tests remain in the non-live suite | Debian/Ubuntu execution is not a release requirement. No claim of complete OSV coverage. |
+| `.deb` archive inspection | VERIFIED CLI SCAN ON KALI; vulnerability result unsupported | `scanner/malware_scanner.py` captures binary and Debian source identity; `main.py` includes `--scan-deb` and optional `--preinstall-deb` | Current temporary benign `.deb` scan: complete ClamAV coverage, `no_detection`, no malware limitations; CLI exit 1 due Kali vulnerability status `unsupported`; package was not installed | Fixture coverage is not a malware-detection or vulnerability-coverage guarantee. |
+| APT pre-install hook | EXPERIMENTAL; LOCAL TESTS AND HISTORICAL KALI GUEST EVIDENCE | Protocol v3 parser, identity/path validation, fail-closed malware handling, transaction-level vulnerability assessment and exact `INSTALL` prompt | Current non-live APT hook/lifecycle/CLI tests passed; six automated scenarios and one manual multi-package transaction passed in isolated Kali guest on 2026-11-09 | Do not claim fresh Kali installation/lifecycle validation; no real APT ran in this final verification. |
 | Repository inspection and pre-execution | PARTIAL | Existing inventory/static scanners plus explicit `--safe-run` in `scanner/execution_guard.py` | Harmless marker child cancellation/approval and focused tests recorded in audit/final reports | This is an opt-in wrapper, not automatic interception or a sandbox. Document and test unsupported paths, repository mutation races, worktrees, submodules and bypasses. |
 | ClamAV integration | IMPLEMENTED; UNIT TESTED; TCG PERFORMANCE BLOCKED | `scanner/malware_scanner.py` includes availability, bounded subprocesses, stale-signature warnings, incomplete states, and opt-in per-stage timing/child CPU/RSS diagnostics | Latest harmless local Kali `.deb` completed malware inspection in 12.191s ClamAV wall / 12.161s child CPU, with 989632 KiB completed-child RSS high-water; empty-directory scan took 11.892s / 11.875s CPU and 989064 KiB RSS high-water. | ClamAV initialization/database loading dominates even an empty scan on this host. The previous TCG guest timeout has not been reproduced with new instrumentation and remains unresolved; no security coverage or timeout was weakened. |
 | Text and JSON reporting / CLI | PARTIAL | `main.py` supports host reports, `.deb`, repository scan, `--safe-run`, `--doctor`, JSON/text output; `.deb` reports now include a separate OSV result | Offline suite: **434 passed, 2 skipped**; live-enabled suite: **436 passed**; real synthetic Kali `.deb` scan recorded | Continue review of unsupported, incomplete and error exit semantics; verify secret/data minimization. |
 | Setup, enable/disable, uninstall and recovery | IMPLEMENTED; UNIT TESTED; target integration BLOCKED BY ENVIRONMENT | `scanner/apt_lifecycle.py` and `--apt-integration status/install/enable/disable/uninstall`; first-order `00` drop-in, dedicated file/receipt, strict ownership/hash checks, conflict refusal, idempotence and failed-install rollback | Temporary-root lifecycle tests, CLI root-refusal tests, and isolated `apt-config` order/config parsing tests; persistent host configuration untouched | Real root installation, file ownership/permissions on supported distributions and interruption recovery after process death remain unverified. Explicit APT config overrides can reorder/bypass the hook. |
 | Packaging and CI | PARTIAL | `pyproject.toml`, Python 3.11–3.14 workflow with pinned action SHAs | Local wheel/install smoke check recorded earlier; workflow YAML parsed | GitHub CI has not run; non-3.14 matrix jobs unverified. |
-| Kali primary target | IMPLEMENTED; UNIT TESTED; GUEST E2E BLOCKED | Kali `os-release` detection, `dpkg-query` inventory, diagnostics, Debian `.deb` inspection, ClamAV, APT hook and lifecycle code | Kali-specific unit coverage and the current offline suite; no real Kali APT transaction or privileged lifecycle evidence | Kali OSV assessment is explicitly unsupported: no Kali-specific authoritative provider or validated package/version mapping is configured. Do not apply Debian/Ubuntu advisory matches to Kali. |
+| Kali sole supported target | LIMITED CORE VERIFIED | Kali `os-release` detection, `dpkg-query` inventory, `.deb` inspection, ClamAV, repository scan, safe-run and diagnostics | Current Kali CLI smoke checks plus 672 focused tests; historical isolated Kali APT guest evidence | Kali OSV assessment remains explicitly unsupported. Do not apply Debian/Ubuntu advisory matches to Kali. Fresh protected Kali install/lifecycle is outside the limited core claim. |
 | Security review and release readiness | PARTIAL — NOT READY for general deployment | Reports document race and enforcement limitations; current APT integration remains experimental | Staged diff reviewed earlier; latest `git diff --check` passed | Complete threat/coverage review and VM tests. No publish or persistent security configuration before explicit authorization. |
 
-## Disposable Kali APT environment blocker
+## Historical Kali APT environment inventory (2026-10-29)
 
 The primary host currently has QEMU and `qemu-img`, but no `/dev/kvm`, no Kali
 image in the checked temporary or conventional VM-image locations, and no
@@ -58,13 +82,14 @@ installation tests. A disposable Kali VM/snapshot with hardware acceleration
 or equivalent ClamAV throughput is required. No image was downloaded during
 this work.
 
-## Remaining required verification
+## Current remaining verification
 
-The only release-critical verification still blocked is running the five
-real-APT and lifecycle scenarios in disposable Kali snapshots. No additional
-implementation feature is required by the frozen Kali-first scope. Secondary
-Debian/Ubuntu compatibility must not be inferred from Kali tests, but is not a
-prerequisite for limited Kali use.
+No additional Kali limited-core implementation or test work remains from this
+review. Fresh protected Kali installation/lifecycle and real APT transaction
+validation remain unverified, but the APT integration is experimental and
+outside the limited core CLI claim. Historical isolated Kali guest evidence
+already covers six automated APT scenarios and one manual multi-package
+transaction. Debian/Ubuntu compatibility is not a release prerequisite.
 
 ## Fresh-session revalidation (2026-10-29)
 
@@ -437,7 +462,7 @@ fresh guest snapshots with KVM or equivalent throughput, root access, the
 documented test prerequisites, and local evidence storage to complete the
 blocked checks.
 
-## Kali primary-target update (2026-10-29)
+## Historical Kali primary-target update (2026-10-29; superseded by the Kali-only release scope above)
 
 - Kali is the primary supported platform for host information, installed
   package inventory, `.deb` inspection, ClamAV assessment, diagnostics, and
@@ -491,5 +516,7 @@ blocked checks.
 | Automated tests | COMPLETE (offline) | Focused: 270 passed, 1 skipped. Full offline: 1,203 passed, 11 skipped, 0 failed in 219.77s. Live/privileged tests skipped. |
 | Security audit | PARTIAL | Manual source review and regressions only; no obvious prohibited shell/eval/pickle/yaml patterns found. Strix exploit validation blocked because model credentials are unavailable. |
 
-This repository is **not production-ready or end-to-end verified** until live
-guest integration and the remaining performance measurements are completed.
+The Kali-only limited core CLI is ready for final sign-off based on the current
+evidence at the top of this checklist. This does not claim fresh protected
+Kali deployment or lifecycle readiness. Full deployment and optional
+performance work remain outside this release scope.

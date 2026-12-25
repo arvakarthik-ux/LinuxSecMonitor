@@ -1204,9 +1204,21 @@ def test_repository_security_renderer_escapes_controls_and_handles_legacy_data()
     assert "package\\r.json" in rendered
     assert "token redacted\\n" in rendered
     assert "Review this.\\x1b[31m" in rendered
+    assert "Context:" not in rendered
     assert "\x1b" not in rendered
     assert "\r" not in rendered
     assert "Review findings: None reported" in main._render_repository_security_text({"findings": None})
+
+
+def test_repository_security_renderer_displays_available_context():
+    rendered = main._render_repository_security_text({
+        "findings": [{
+            "rule_id": "token-like-value", "severity": "high", "path": "docs/README.md",
+            "context": "documentation", "evidence": "redacted", "explanation": "Review it.",
+        }],
+    })
+
+    assert "Context: documentation" in rendered
 
 
 def test_scan_repo_text_escapes_control_characters_in_malware_paths_and_errors():

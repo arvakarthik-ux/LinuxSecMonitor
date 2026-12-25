@@ -122,16 +122,12 @@ def _run_with_pty(argv, *, env: dict[str, str], cwd, answer: bytes | None,
                         )
                     scan_release.touch()
 
-            if not menu_sent and (
-                b"2. CONTINUE\n" in output
-                or b"2. CONTINUE (disabled)\n" in output
-            ):
-                if b"2. CONTINUE (disabled)\n" in output:
-                    # Select STOP & DELETE, then decline the explicit deletion
-                    # prompt so the test leaves the cloned destination intact.
-                    os.write(master_fd, b"\r")
-                else:
+            if not menu_sent and b"> CONTINUE" in output:
+                if b"> CONTINUE (disabled)" in output:
+                    # Continue is unavailable; select STOP and preserve the clone.
                     os.write(master_fd, b"\x1b[B\r")
+                else:
+                    os.write(master_fd, b"\r")
                 menu_sent = True
 
             if (

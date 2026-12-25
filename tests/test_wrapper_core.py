@@ -432,45 +432,145 @@ def test_git_hook_coverage_is_required_for_wrapper_approval():
         "git_hook_config_fingerprint": "a" * 64,
     }
     assert CommandWrapper._inspection_block_reason(report) == (
-        "Git hook configuration coverage is unresolved "
-        "(git_hooks=git_hook_unresolved)"
+        "Git hook configuration coverage status is missing"
     )
     assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
-        "Git hook configuration coverage is unresolved "
-        "(git_hooks=git_hook_unresolved)"
+        "Git hook configuration coverage status is missing"
     )
 
     report["coverage_complete"] = False
     assert CommandWrapper._inspection_block_reason(report) == (
         "repository inspection is incomplete "
         "(inventory=complete; malware=complete; security=complete; "
-        "git_hooks=git_hook_unresolved)"
+        "git_hooks=coverage status is missing)"
     )
     report["coverage_complete"] = True
 
     report["git_hook_config_coverage"] = "local_only"
+    report["git_hook_config_reason_code"] = "git_command_config_unresolved"
     assert CommandWrapper._inspection_block_reason(report) == (
-        "Git hook configuration coverage is unresolved "
-        "(git_hooks=git_hook_unresolved)"
+        "Git hook configuration coverage is incomplete (reason=git_command_config_unresolved)"
     )
     assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
-        "Git hook configuration coverage is unresolved "
-        "(git_hooks=git_hook_unresolved)"
+        "Git hook configuration coverage is incomplete (reason=git_command_config_unresolved)"
     )
 
     report["git_hook_config_coverage"] = "complete"
+    report["git_hook_config_reason_code"] = "complete"
     assert CommandWrapper._inspection_block_reason(report) is None
     assert CommandWrapper._clone_review_block_reason(report, "same-hash") is None
 
     report["git_hook_config_coverage"] = "not_applicable"
+    report.pop("git_hook_config_reason_code")
     assert CommandWrapper._inspection_block_reason(report) == (
-        "Git hook configuration coverage is unresolved "
-        "(git_hooks=git_hook_unresolved)"
+        "Git hook configuration coverage is incomplete"
     )
     assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
-        "Git hook configuration coverage is unresolved "
-        "(git_hooks=git_hook_unresolved)"
+        "Git hook configuration coverage is incomplete"
     )
+
+
+@pytest.mark.parametrize("reason_code", [
+    "host_config_unavailable", "git_command_config_unavailable",
+    "git_command_config_unresolved", "git_environment_override",
+    "git_config_nosystem_invalid", "local_config_unavailable",
+    "system_config_unavailable", "git_home_unavailable",
+    "git_xdg_config_unavailable", "config_syntax_unsupported",
+    "hook_config_redirect_unresolved", "default_hook_review_incomplete",
+    "config_changed_during_assessment", "environment_changed_during_assessment",
+    "assessment_error", "assessment_not_attempted",
+    "assessment_result_discarded_snapshot_failure", "incomplete_unknown",
+    "unavailable_unknown",
+])
+def test_git_hook_failure_reason_is_reported_without_changing_fail_closed_gate(reason_code):
+    report = {
+        "coverage_complete": True,
+        "git_hook_config_coverage": "unavailable",
+        "git_hook_config_reason_code": reason_code,
+    }
+
+    assert CommandWrapper._git_hook_config_block_reason(report) is True
+    assert CommandWrapper._inspection_block_reason(report) == (
+        f"Git hook configuration coverage is incomplete (reason={reason_code})"
+    )
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") == (
+        f"Git hook configuration coverage is incomplete (reason={reason_code})"
+    )
+
+
+def test_unknown_git_hook_reason_is_not_echoed():
+    report = {
+        "coverage_complete": True,
+        "git_hook_config_coverage": "unavailable",
+        "git_hook_config_reason_code": "password=hunter2",
+    }
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "Git hook configuration coverage is incomplete"
+    )
+
+
+@pytest.mark.parametrize(
+    "fingerprint",
+    [None, "a" * 63, "A" * 64, "g" + "a" * 63],
+    ids=["missing", "wrong-length", "uppercase", "non-hex"],
+)
+def test_git_hook_fingerprint_errors_are_specific_and_fail_closed(fingerprint):
+    report = {
+        "coverage_complete": True,
+        "scanner_status": {
+            "inventory": {"coverage_complete": True},
+            "malware": {"coverage_complete": True, "status": "no_detection"},
+            "security": {"coverage_complete": True},
+        },
+        "repository_content_hash": "same-hash",
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": fingerprint,
+    }
+
+    expected = (
+        "Git hook configuration fingerprint is missing"
+        if fingerprint is None
+        else "Git hook configuration fingerprint is invalid"
+    )
+    assert CommandWrapper._git_hook_config_block_reason(report) is True
+    assert CommandWrapper._inspection_block_reason(report) == expected
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") == expected
+
+
+def test_missing_git_hook_fingerprint_key_is_fail_closed():
+    report = {
+        "coverage_complete": True,
+        "scanner_status": {
+            "inventory": {"coverage_complete": True},
+            "malware": {"coverage_complete": True, "status": "no_detection"},
+            "security": {"coverage_complete": True},
+        },
+        "repository_content_hash": "same-hash",
+        "git_hook_config_coverage": "complete",
+    }
+
+    assert CommandWrapper._git_hook_config_block_reason(report) is True
+    assert CommandWrapper._inspection_block_reason(report) == (
+        "Git hook configuration fingerprint is missing"
+    )
+
+
+def test_complete_git_hook_coverage_requires_valid_lowercase_sha256():
+    report = {
+        "coverage_complete": True,
+        "scanner_status": {
+            "inventory": {"coverage_complete": True},
+            "malware": {"coverage_complete": True, "status": "no_detection"},
+            "security": {"coverage_complete": True},
+        },
+        "repository_content_hash": "same-hash",
+        "git_hook_config_coverage": "complete",
+        "git_hook_config_fingerprint": "0123456789abcdef" * 4,
+    }
+
+    assert CommandWrapper._git_hook_config_block_reason(report) is False
+    assert CommandWrapper._inspection_block_reason(report) is None
+    assert CommandWrapper._clone_review_block_reason(report, "same-hash") is None
 
 
 class TestUnknownCommands:

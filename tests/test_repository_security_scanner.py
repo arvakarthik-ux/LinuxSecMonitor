@@ -66,6 +66,76 @@ def scanner_rule_matches(rule_id: str, line: bytes) -> bool:
     return pattern is not None and pattern.search(line) is not None
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("docs/security.md", "documentation"),
+        ("README.rst", "documentation"),
+        ("src/README", "documentation"),
+        ("tests/example.py", "test-or-fixture"),
+        ("src/test_parser.py", "test-or-fixture"),
+        ("fixtures/payload.bin", "test-or-fixture"),
+        ("src/module.py", "repository-file"),
+    ],
+)
+def test_finding_context_classification(path, expected):
+    assert scanner._finding_context(path) == expected
+
+
+def test_finding_context_is_serialized_and_appended_for_positional_compatibility():
+    finding = scanner.RepositorySecurityFinding(
+        "rule", "medium", "docs/README.md", "evidence", "review",
+        7, "a" * 64, 1, 2, 3, 4,
+    )
+
+    assert finding.end_line == 4
+    assert finding.context == "repository-file"
+    assert finding.to_dict()["context"] == "repository-file"
+
+
+def test_analyzed_findings_receive_context():
+    fixture = bytes.fromhex("2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d0a")
+    findings, error = _analyze("docs/test_fixture.md", fixture)
+
+    assert error is None
+    assert findings[0].context == "test-or-fixture"
+    assert findings[0].to_dict()["context"] == "test-or-fixture"
+
+
+def test_destructive_disk_overwrite_detects_command_with_device_target():
+    positive_cases = (
+        b"dd if=" + b"/dev/zero of=/dev/sda",
+        b"sudo /sbin/fdisk " + b"/dev/sda",
+        b"parted " + b"/dev/sda mklabel gpt",
+        b"mkfs.ext4 " + b"/dev/sda1",
+        b"shred -n 3 " + b"/dev/sda",
+        b"wipefs --all " + b"/dev/sda",
+        b"echo start; fdisk " + b"/dev/sda",
+        b"(parted " + b"/dev/sda mklabel gpt)",
+    )
+    for command in positive_cases:
+        findings, error = _analyze("script.sh", command)
+
+        assert error is None
+        assert any(item.rule_id == "destructive-disk-overwrite" for item in findings)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"Install fdisk, parted, and gparted to manage partitions.\n",
+        b"The fdisk command can edit partition tables.\n",
+        b"apt install fdisk parted gparted\n",
+        b"Package names: fdisk parted gparted\n",
+    ],
+)
+def test_destructive_disk_overwrite_ignores_package_names_and_prose(content):
+    findings, error = _analyze("README.md", content)
+
+    assert error is None
+    assert not any(item.rule_id == "destructive-disk-overwrite" for item in findings)
+
+
 def test_file_metadata_comparison_detects_mode_change_without_ctime_change():
     before = SimpleNamespace(
         st_dev=1, st_ino=2, st_mode=0o100644, st_uid=1000, st_gid=1000,
@@ -678,6 +748,7 @@ def test_static_scanner_fixture_source_has_no_embedded_detection_samples():
         "test_obfuscation_base64_exec_positive",
         "test_python_dynamic_execution_rule_matches_calls_but_not_re_compile",
         "test_credential_secret_rule_requires_command_word_boundary",
+        "test_destructive_disk_overwrite_detects_command_with_device_target",
     )
     for test_name in fixture_tests:
         test_start = next(
@@ -698,29 +769,35 @@ def test_static_scanner_fixture_source_has_no_embedded_detection_samples():
             if line.strip() in {b"]", b")"}
         )
         fixture_ranges.append((positives_start, positives_end))
-    fixture_lines = {
-        (rule_id, Path(__file__).name, line_number)
-        for line_number, line in enumerate(source_lines, 1)
-        if fixture_ranges[0][0] <= line_number <= fixture_ranges[0][1]
-        for rule_id in ("encoded-command-decoding", "obfuscation-base64-exec")
-        if scanner_rule_matches(rule_id, line)
-    }
-    additional_fixture_findings = {
-        finding for finding in actual_findings
-        if finding[0] in {"python-dynamic-execution", "credential-theft-env-secrets"}
-        and any(start <= finding[2] <= end for start, end in fixture_ranges[1:])
-    }
-    assert {item[0] for item in additional_fixture_findings} == {
-        "python-dynamic-execution", "credential-theft-env-secrets",
-    }
-    assert actual_findings == fixture_lines | additional_fixture_findings, (
-        f"Unexpected or missing fixture findings: unexpected={actual_findings - fixture_lines}, "
-        f"missing={fixture_lines - actual_findings}"
+    expected_fixture_rules = (
+        ("encoded-command-decoding", "obfuscation-base64-exec"),
+        ("python-dynamic-execution",),
+        ("credential-theft-env-secrets",),
+        ("destructive-disk-overwrite",),
     )
+    findings_by_fixture = [set() for _ in fixture_ranges]
+    for rule_id, _, line_number in actual_findings:
+        fixture_index = next(
+            (index for index, (start, end) in enumerate(fixture_ranges)
+             if start <= line_number <= end),
+            None,
+        )
+        assert fixture_index is not None
+        findings_by_fixture[fixture_index].add(rule_id)
+    assert findings_by_fixture == [set(rules) for rules in expected_fixture_rules]
     # Verify every reported finding's actual source line contains the rule match.
     for f in findings:
-        if f.rule_id in {"python-dynamic-execution", "credential-theft-env-secrets"}:
-            assert any(start <= f.line_number <= end for start, end in fixture_ranges[1:])
+        fixture_index = next(
+            (index for index, (start, end) in enumerate(fixture_ranges)
+             if start <= f.line_number <= end),
+            None,
+        )
+        assert fixture_index is not None
+        assert f.rule_id in expected_fixture_rules[fixture_index]
+        if fixture_index:
+            # These fixtures are represented as Python byte-string samples;
+            # the scanner match is against their interpreted content, while
+            # the source line contains only a fragment of that content.
             continue
         line_text = source_lines[f.line_number - 1]
         assert scanner_rule_matches(f.rule_id, line_text), (

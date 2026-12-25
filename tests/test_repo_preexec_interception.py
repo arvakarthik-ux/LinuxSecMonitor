@@ -67,8 +67,11 @@ def _run_with_pty(
     child_status = None
     try:
         while True:
-            if not menu_sent and b"2. CONTINUE" in output:
-                os.write(master_fd, b"\x1b[B\r")
+            if not menu_sent and b"> CONTINUE" in output:
+                if b"> CONTINUE (disabled)" in output:
+                    os.write(master_fd, b"\x1b[B\r")
+                else:
+                    os.write(master_fd, b"\r")
                 menu_sent = True
             if not answer_sent and b"Type exactly RUN" in output:
                 try:

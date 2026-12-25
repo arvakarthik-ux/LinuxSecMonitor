@@ -459,8 +459,10 @@ class TestArgvPreserved:
         assert decision.original_argv == ("git", "checkout", "-b", "feature-branch")
         assert decision.argv == ("git", "checkout", "-b", "feature-branch")
 
-    def test_argv_preserved_in_execution(self):
+    def test_argv_preserved_in_execution(self, monkeypatch):
         """Test that argv is passed correctly to subprocess."""
+        import scanner.signature_info as signature_metadata
+        monkeypatch.setattr(signature_metadata, "signature_info", lambda: {"age_days": 0})
         # Create a temp directory with a valid git repo for scanning
         with tempfile.TemporaryDirectory() as tmpdir:
             repo = Path(tmpdir) / "repo"

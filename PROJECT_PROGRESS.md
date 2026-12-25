@@ -2,6 +2,33 @@
 
 This document tracks the approved master prompt. It is updated as phases finish; incomplete or unverified work is not marked complete.
 
+## Current limited-core release status — 2026-12-25
+
+Kali Linux is the only officially supported operating system. The limited core
+release includes read-only host assessment and package inventory, local `.deb`
+inspection, repository inventory and malware/static review, and explicit
+`--safe-run`. Kali vulnerability assessment is explicitly unsupported.
+Debian/Ubuntu provider paths and recorded scans are compatibility/history
+only, not support commitments.
+
+The actual Kali 2026.3 host JSON inventory succeeded with 4,240 packages and
+reported vulnerability assessment `unsupported`. The focused suite passed
+**672 tests in 54.32s**; the full
+non-live suite passed **1,364 passed, 3 skipped, 9 deselected in 131.94s**;
+the standalone diagnostic runner passed **61 in 0.37s**. Host/doctor text and
+JSON CLI checks exited 0. A temporary benign `.deb` had complete ClamAV
+coverage/no detection, with CLI exit 1 because Kali vulnerability assessment
+is unsupported. A minimal repository scan and exact-token safe-run completed;
+the full worktree scan correctly remained incomplete due skipped entries.
+
+APT integration is experimental; Git/GitHub wrappers are optional. Debian-only
+G7 is NOT APPLICABLE to this Kali-only release and remains unchecked/not
+passed, with its historical evidence preserved. Fresh protected Kali
+installation/lifecycle is not verified and is outside the limited core CLI
+claim. The limited core CLI is ready for final sign-off; this is not a
+protected-deployment readiness claim. Historical entries below describe the
+state at their recorded dates and do not override this current scope/status.
+
 ## Baseline
 
 - Development repository: `/home/kali/LinuxSecMonitor-fresh`
@@ -22,7 +49,7 @@ This document tracks the approved master prompt. It is updated as phases finish;
 | 4. Git and GitHub CLI | IN PROGRESS | Added global Git option parsing, gh wrapper classification/interception, content policy checks, shared menu, operation-identity-bound Git deletion, and no-checkout/filter-disabled tree materialization. External Git filter attributes block review as incomplete. Offline tests pass; live GitHub CLI and supported-guest deployment remain unverified. |
 | 5. Shared review UI and malware explanations | IN PROGRESS | Added common TTY menu, arrow-key navigation, terminal restoration, disabled Continue, unknown-behavior-safe malware explanations, and signature metadata/freshness warnings. |
 | 6. Safe deletion and allowlist | IN PROGRESS | Git tree removal uses captured inode/parent/mount identities and explicit confirmation. APT deletion refuses and prints exact, shell-quoted cache removal commands. Added root-only hash allowlist integration for eligible heuristics in APT and Git; confirmed malware and incomplete scans remain blocking. |
-| 7. Full verification and documentation | IN PROGRESS | README and threat model updated. Full suite completed with environment-limited failures; privileged guest installation verification remains outstanding. |
+| 7. Full verification and documentation | LIMITED CORE VERIFIED | Kali-only scope and release evidence are reconciled; current non-live and focused suites pass. Fresh protected Kali lifecycle remains unverified and outside the limited core CLI claim. |
 
 ## Decisions and conflicts
 

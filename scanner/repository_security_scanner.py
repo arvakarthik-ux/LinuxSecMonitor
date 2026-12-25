@@ -65,8 +65,14 @@ _RISKY_COMMAND_PATTERNS = (
     ("credential-theft-env-secrets", re.compile(rb"(?im)\b(?:echo|printf|cat|env)\b[^\r\n]*(?:AWS|GITHUB|GITLAB|DOCKER|NPM|PYPI|HEROKU|AZURE|GCLOUD|KUBECONFIG|SSH|JWT|TOKEN|SECRET|PASSWORD|API_KEY)\b")),
     # Destructive behavior: recursive deletion
     ("destructive-recursive-deletion", re.compile(rb"(?im)\brm\s+-(?:r|R)(?:f|F)?\s+/")),
-    # Destructive behavior: disk/device overwrite
-    ("destructive-disk-overwrite", re.compile(rb"(?im)(?:dd\s+(?:if|of)=/(?:dev|proc)|mkfs|fdisk|parted|shred|wipefs)")),
+    # Destructive behavior: disk/device overwrite. Require command position and
+    # a device target so prose and package names are not treated as execution.
+    ("destructive-disk-overwrite", re.compile(
+        rb"(?im)(?:^|[|;&]\s*|\$\(\s*|\(\s*)(?:sudo\s+)?(?:command\s+)?"
+        rb"(?:/(?:usr/)?(?:s?bin)/)?(?:dd\s+(?:if|of)=/(?:dev|proc)/[^\s;|&]+|"
+        rb"(?:mkfs(?:\.[A-Za-z0-9_-]+)?|fdisk|parted|shred|wipefs)\b"
+        rb"[^\r\n;|&]{0,120}/dev/[^\s;|&]+)"
+    )),
     # Obfuscation: base64 decode piped to a shell/interpreter for execution.
     # The interpreter must be the *target* of the decode pipeline; bare
     # interpreter names (python, node, ...) must not match on their own.
@@ -111,6 +117,7 @@ class RepositorySecurityFinding:
     end_byte: int | None = None
     start_line: int | None = None
     end_line: int | None = None
+    context: str = "repository-file"
 
     def to_dict(self) -> dict[str, object]:
         result: dict[str, object] = {
@@ -119,6 +126,7 @@ class RepositorySecurityFinding:
             "path": self.path,
             "evidence": self.evidence,
             "explanation": self.explanation,
+            "context": self.context,
         }
         if self.line_number is not None:
             result["line_number"] = self.line_number
@@ -963,7 +971,35 @@ def _finding(
         findings.append(RepositorySecurityFinding(
             rule_id, severity, path, evidence, explanation, line_number,
             file_sha256, start_byte, end_byte, start_line, end_line,
+            _finding_context(path),
         ))
+
+
+def _finding_context(path: str) -> str:
+    """Classify the file location without changing the finding's severity."""
+    parts = tuple(part.lower() for part in Path(path).parts)
+    name = parts[-1] if parts else ""
+    is_test_file = (
+        name.startswith("test_")
+        or name.startswith("test.")
+        or ".test." in name
+        or ".spec." in name
+        or re.search(r"_test(?:\.[^.]+)?$", name) is not None
+        or re.search(r"_spec(?:\.[^.]+)?$", name) is not None
+    )
+    if any(
+        part in {"test", "tests", "fixture", "fixtures", "__tests__", "__fixtures__"}
+        for part in parts[:-1]
+    ) or is_test_file:
+        return "test-or-fixture"
+    if (
+        any(part in {"doc", "docs", "documentation"} for part in parts[:-1])
+        or name == "readme"
+        or name.startswith("readme.")
+        or Path(name).suffix.lower() in {".md", ".markdown", ".rst"}
+    ):
+        return "documentation"
+    return "repository-file"
 
 
 def _analyze_file(

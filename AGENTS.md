@@ -2,17 +2,17 @@
 
 ## Project Architecture
 
-LinuxSecMonitor is a unified Linux security tool for Debian-family distributions (primary: Kali Linux; secondary: Debian, Ubuntu). It operates in multiple modes:
+LinuxSecMonitor is developed and officially supported only on Kali Linux. Debian and Ubuntu behavior retained in source or tests is compatibility code and is not a release support claim. It operates in multiple modes:
 
 **Host Assessment (read-only):**
 - `main.py` → `scanner/system_info.py` → `scanner/package_scanner.py` → `scanner/vulnerability_assessment.py`
 - Collects OS/distribution/kernel/CPU/Python/hostname
 - Inventories installed packages via `dpkg-query`
-- Queries Ubuntu/Debian OSV records for vulnerability assessment (Kali explicitly unsupported)
+- Kali vulnerability assessment is explicitly unsupported; Debian/Ubuntu OSV providers remain compatibility code and are not used to claim Kali coverage
 - Caches validated full Debian OSV advisories on disk (24h default)
 - Outputs human-readable text or structured JSON
 
-**Downloaded Package Scanning (opt-in, pre-install):**
+**Downloaded `.deb` Package Scanning (opt-in, pre-install):**
 - `--scan-deb`: Scans a local `.deb` without installing (malware + vulnerability)
 - `--preinstall-deb`: Scans `.deb`, requires exact `INSTALL` confirmation, then runs `apt-get install --no-remove` on private snapshot
 - Creates size-limited private snapshot; scans snapshot; passes same snapshot to APT
@@ -55,7 +55,7 @@ LinuxSecMonitor is a unified Linux security tool for Debian-family distributions
 1. **Host security assessment** — read-only package inventory and conservative vulnerability matching
 2. **Downloaded Debian package scanning** — scan `.deb` before installation with explicit approval
 3. **Repository scanning** — inventory, malware scan, static review before scripts/builds/dependency installation
-4. **APT integration** — examine transaction packages/dependencies before installation scripts execute
+4. **Kali APT integration (experimental)** — examine transaction packages/dependencies before installation scripts execute
 5. **Detailed terminal security reports** — human-readable and JSON output with advisory context
 6. **Explicit user approval** — exact token confirmation (`INSTALL`/`RUN`) with timeout, EOF, interrupt handling
 7. **Safe cancellation** — blocks package installation scripts from executing on cancel
@@ -165,7 +165,7 @@ python -m pytest tests/integration/ -v -k "not live_osv and not live_debian_osv 
 - `tests/test_malware_scanner.py` — ClamAV integration, static maintainer-script review
 - `tests/test_package_scanner.py` — dpkg-query parsing, distribution support
 - `tests/test_repository_*.py` — inventory, malware scan, static security review
-- `tests/test_vulnerability_assessment.py` — OSV querying, Debian/Ubuntu matching, Kali unsupported
+- `tests/test_vulnerability_assessment.py` — OSV provider compatibility tests and explicit Kali-unsupported behavior
 - `tests/test_wrapper_*.py` — classifier, detector, cache, approval, scanners, path, core, install
 
 **Integration Tests (require specific environments):**
@@ -177,7 +177,7 @@ python -m pytest tests/integration/ -v -k "not live_osv and not live_debian_osv 
 **Test Markers (pytest.ini):**
 - `live_osv` — optional integration tests contacting real OSV API
 - `live_debian_osv` — optional integration tests contacting Debian OSV data
-- `real_apt` — opt-in privileged APT tests; only run in disposable Debian/Ubuntu guest
+- `real_apt` — opt-in privileged APT tests; only run in a disposable Kali guest for this release (Debian/Ubuntu scenarios are compatibility tests, not supported-release validation)
 
 **Run Focused Tests Before Regression:**
 ```bash

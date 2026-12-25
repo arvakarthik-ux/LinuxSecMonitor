@@ -95,7 +95,7 @@ def _snapshot_workspace(hook_assessment=None):
 _SAFE_SCANNER_REASON_CODES = {
     "timeout", "scanner_error", "invalid_result", "incomplete_coverage",
     "repository_changed", "snapshot_error", "scan_lock_error", "file_limit",
-    "entry_limit", "size_limit", "time_limit", "filesystem_read_error",
+    "entry_limit", "size_limit", "scanner_limit", "time_limit", "filesystem_read_error",
     "filesystem_error",
 }
 
@@ -109,7 +109,8 @@ _SKIPPED_REASON_CODES = {
     "copy_size_limit": "size_limit",
     "read_size_limit": "size_limit",
     "invalid_file_size": "size_limit",
-    "clamav_scan_limit": "size_limit",
+    # ClamAV's generic limit alert includes non-size caps such as recursion.
+    "clamav_scan_limit": "scanner_limit",
     "staging_time_limit": "time_limit",
     "static_review_time_limit": "time_limit",
     "directory_read_error": "filesystem_read_error",

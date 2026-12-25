@@ -1,10 +1,32 @@
 # LinuxSecMonitor
 
-## Protected system installation
+## Limited core release
 
-For a new supported Kali, Debian, or Ubuntu host, the project installer builds
-the wheel as the normal user, validates it, then asks for administrator
-authorization to install the protected runtime and integrations:
+Kali Linux is the only officially supported operating system for this release.
+The limited core includes read-only host assessment and package inventory,
+local `.deb` inspection, repository inventory and malware/static review, and
+the explicit `--safe-run` workflow. Kali vulnerability assessment is
+explicitly unsupported. Debian and Ubuntu OSV providers remain compatibility
+code only; Debian and Ubuntu deployment compatibility is not a release
+requirement. An unavailable scanner, stale signatures, or incomplete coverage
+must not be read as a clean result.
+
+The APT pre-install hook is experimental. Git and GitHub command wrappers are
+optional user-mediated integrations, not automatic system-wide enforcement.
+The protected system installer and APT hook are not part of the supported core
+deployment claim. Debian-specific G7 lifecycle validation is not applicable to
+this Kali-only release and remains unchecked; no Debian deployment claim is
+made. The non-live local suite passed as recorded under
+[Tests](#tests).
+
+## Protected system installation (not validated for this release)
+
+The project includes a protected-system installer. Kali is the only supported
+target; the installer has not been validated on Kali as a fresh deployment.
+It builds and validates the wheel as the normal user, then requests
+administrator authorization to install the protected runtime and integrations.
+That deployment path is not validated for this limited core release. The
+command is documented for review and future isolated validation:
 
 ```bash
 ./install.sh
@@ -18,9 +40,12 @@ pip or setuptools. It creates a disposable unprivileged build environment with
 then discards the build environment before protected installation. It installs
 the runtime under `/opt/linuxsecmonitor`, configures the APT hook and user Git
 wrappers (including `gh repo clone`), and enables the weekly signature timer.
-The source checkout remains separate. The installer has source-level and
-unprivileged wheel-build coverage; a fresh protected host installation has
-not been exercised in this development session.
+The source checkout remains separate. Source-level, wheel, and mocked
+deployment/rollback tests pass, but fresh Kali protected installation,
+upgrade/adoption, APT ordering, systemd state, and uninstall have not been
+validated for this release. Use the virtual-environment install below for the
+limited core CLI. This command is provided for future isolated Kali validation,
+not as a verified deployment procedure.
 
 Check the installation with:
 
@@ -113,9 +138,12 @@ missed; warm-cache, repository, multiple-file, and concurrent scan timings
 remain unverified. Do not interpret this measurement as a clean scan or as a
 safety guarantee.
 
-### Using the installed integrations
+### Optional installed integrations (experimental)
 
-After installation, use the normal commands:
+After a protected installation, the optional wrappers and APT hook can be
+used with the normal commands below. Fresh Kali protected-install lifecycle
+is not validated for this release. APT hook behavior has historical isolated
+Kali guest evidence; no Debian deployment claim is made.
 
 ```bash
 git clone https://github.com/OWNER/REPOSITORY.git
@@ -150,14 +178,14 @@ sudo systemctl enable --now linuxsecmonitor-signatures.timer
 The cache uses a fixed seven-day TTL and does not expose a parallel scan-job
 setting. There are no cache-TTL or parallelism tuning commands.
 
-Kali Linux is LinuxSecMonitor's primary supported target; Debian and Ubuntu are secondary compatibility targets. LinuxSecMonitor collects Linux host details, inventories Debian-family packages, and compares package versions only with vulnerability data validated for the detected distribution. Host scans and assessment are read-only. Separate opt-in modes can scan a downloaded `.deb` without installing it, inventory and statically review a repository, or request an explicitly confirmed local-package installation after scanning. It does not claim complete vulnerability coverage or package safety.
+LinuxSecMonitor collects Kali host details and installed package inventory. Kali host assessment is read-only; Kali-specific vulnerability matching is not implemented. Separate opt-in modes scan a downloaded `.deb` without installing it, inventory and statically review a repository, or request an explicitly confirmed local-package installation after scanning. The APT hook remains experimental, and the CLI does not claim complete vulnerability coverage or package safety.
 
 ## Key features
 
 - Collects operating system, distribution and version when available, kernel version, CPU architecture, Python version, and hostname.
-- Primary target: Kali Linux package inventory with `dpkg-query`, local `.deb` inspection, ClamAV coverage reporting, and the opt-in APT hook/lifecycle. Disposable Kali guest verification was completed on 2026-11-09 in an isolated Docker guest: six automated scenarios plus a manual multi-package transaction; see [Disposable guest validation](#disposable-guest-validation).
-- Inventories installed Debian, Ubuntu, and Kali packages with `dpkg-query` where supported. Source package metadata is retained internally for Debian assessment.
-- Performs conservative, distribution-aware vulnerability assessment using Ubuntu and Debian OSV records. Kali vulnerability matching is explicitly unsupported.
+- Kali package inventory with `dpkg-query`, local `.deb` inspection, and ClamAV coverage reporting. The APT hook is experimental. Its six automated scenarios and one manual multi-package transaction have historical isolated Kali guest evidence from 2026-11-09; this is not Debian installation or lifecycle evidence.
+- Inventories Kali packages with `dpkg-query`. Debian and Ubuntu parsing/provider paths remain compatibility code and are not release-supported.
+- Keeps conservative Debian/Ubuntu OSV provider code for compatibility tests; Kali vulnerability matching is explicitly unsupported and does not consume those records.
 - Adds available OSV summaries, details, references, and Debian urgency as advisory context. Urgency is kept separate from severity.
 - Writes human-readable text or structured JSON reports.
 - Provides optional progress and timing diagnostics on standard error.
@@ -165,7 +193,7 @@ Kali Linux is LinuxSecMonitor's primary supported target; Debian and Ubuntu are 
 - Caches validated full Debian OSV advisory records on disk for 24 hours by default.
 - Inventories local repository files and can separately scan a bounded snapshot with ClamAV; repository code is never executed.
 - Runs bounded static heuristics over repository files to produce review leads for selected secrets, dependency sources, lifecycle scripts, and risky command patterns. These heuristics are not a malware verdict or a complete code audit.
-- Offers `--safe-run` to review a repository and require exact interactive approval before one explicit command; this is a user-mediated wrapper, not automatic execution interception or a sandbox.
+- Offers `--safe-run` to review a repository and require exact interactive approval before one explicit command; this is a user-mediated wrapper, not automatic execution interception or a sandbox. The installed Git and GitHub CLI wrappers are optional integrations and can be bypassed.
 - Can scan a local `.deb` without installing it, with separate manual pre-install and experimental APT-hook workflows. The manual workflow requires complete no-detection coverage; the APT hook requires explicit terminal approval for every transaction and never allows incomplete scans.
 
 ## How a scan works
@@ -201,7 +229,7 @@ as an empty advisory result.
 
 ## Requirements and installation
 
-Python 3.11 or newer is required. Python 3.10 reached end of life on 2026-10-01 and no longer receives security fixes ([final Python 3.10 security release](https://www.python.org/downloads/release/python-31022/)). Debian 12 and newer supported Ubuntu/Kali releases provide suitable Python versions; Ubuntu 22.04's system Python 3.10 does not meet this requirement unless a separately maintained Python 3.11+ interpreter is available. Full package inventory is intended for Debian, Ubuntu, and Kali Linux systems with `dpkg-query` available. On Windows, system information and the mocked automated tests can run, but package inventory reports that the operating system is unsupported.
+Python 3.11 or newer is required. Python 3.10 reached end of life on 2026-10-01 and no longer receives security fixes ([final Python 3.10 security release](https://www.python.org/downloads/release/python-31022/)). Kali installations must provide Python 3.11+ and `dpkg-query`; Debian and Ubuntu are not supported release targets. On Windows, system information and mocked tests can run, but package inventory reports that the operating system is unsupported.
 
 Install the CLI into a Python virtual environment without changing system APT
 configuration:
@@ -252,6 +280,14 @@ reason codes, coverage, and limitations. The wrapper delegates directly to the
 validated checkout interpreter with a fixed trusted environment; it does not
 run a separate outer scan or re-enter the wrapper.
 
+When repository coverage is incomplete, the JSON report includes a bounded
+`malware_diagnostic` object with the malware status and reason code, scanner
+errors and limitations, mapped skip details, the scanner's omitted-detail
+count, and the ClamAV exit status when available. Message lists and mapped skip
+details are capped, with separate omitted/truncated counts. The report never
+includes raw ClamAV output or repository file contents. This evidence explains
+the incomplete stage; it does not change the wrapper's fail-closed decision.
+
 Use `linuxsecmonitor --doctor` inside the environment to check read-only
 platform and tool prerequisites. To stop using the command in the current
 shell, deactivate the virtual environment. To uninstall only LinuxSecMonitor
@@ -278,9 +314,9 @@ The development virtual-environment install does not install ClamAV. The
 protected `./install.sh` path requires an existing `clamscan` and `freshclam`
 and enables the LinuxSecMonitor signature-update timer.
 
-The WSL instructions apply when WSL is running a supported Debian, Ubuntu, or Kali Linux distribution; WSL itself is not a separate package-inventory target.
+WSL is not a separate package-inventory target. Kali under WSL is not currently release-validated; use a Kali Linux host for supported operation.
 
-### Debian, Ubuntu, Kali Linux, and WSL
+### Kali Linux
 
 From the project directory:
 
@@ -569,7 +605,9 @@ Exit codes for this command:
 ### Experimental APT Pre-Install-Pkgs hook (manual, temporary-config testing)
 
 LinuxSecMonitor also has an opt-in `--apt-preinstall-hook` mode for APT's
-Pre-Install-Pkgs protocol version 3. On Debian 12, APT 2.6.1 can be given a
+Pre-Install-Pkgs protocol version 3. The following Debian 12 / APT 2.6.1
+procedure is historical compatibility documentation only and is not a
+supported-platform or release validation procedure. APT 2.6.1 can be given a
 temporary configuration file passed only to the test commands. The procedure
 below clears and rebuilds only the `DPkg::Pre-Install-Pkgs` list so LinuxSecMonitor runs
 before the currently configured hooks. It does not modify permanent APT
@@ -1068,8 +1106,10 @@ package-identity mismatches. The hook does not execute package maintainer
 scripts; APT/dpkg may run them later if installation is approved.
 
 The hook also runs one transaction-level OSV assessment using the package
-source identities from the inspected archives. On supported Debian/Ubuntu
-systems, assessment errors or `requires_review` block the transaction. An
+source identities from the inspected archives. Debian/Ubuntu provider behavior
+is compatibility code and does not establish support for those operating
+systems. Assessment errors or `requires_review` block when an applicable
+provider is selected. An
 unsupported distribution is reported explicitly; exact `INSTALL` approval can
 still continue after the malware checks pass. A vulnerability finding is
 reported for the user's decision and does not itself prevent an explicit
@@ -1094,10 +1134,11 @@ no persistent LinuxSecMonitor hook entry created by that test procedure.
 
 ### APT hook lifecycle
 
-The supported installation path is `./install.sh`; it creates the protected
-runtime and registers the APT hook after validating a dynamically discovered
-wheel. Do not point the privileged hook at a development checkout or a
-user-writable virtual environment. Check the active installation with:
+The protected installer is implemented and has source-level, wheel, and
+mocked lifecycle coverage, but it has not been validated as a fresh Kali
+deployment for this release. The APT integration remains experimental. Do not
+point the privileged hook at a development checkout or a user-writable virtual
+environment. Check an existing installation read-only with:
 
 ```bash
 linuxsecmonitor --apt-integration status
@@ -1153,7 +1194,8 @@ command explicitly passed through that wrapper. It does not intercept cloned
 repositories or act as a sandbox; direct shells, editors, build tools,
 dependency managers, subprocesses launched elsewhere, and concurrent repository
 changes are outside its enforcement. Vulnerability matching is limited to
-supported Debian/Ubuntu OSV data and package mappings. ClamAV detects known
+compatibility-tested Debian/Ubuntu OSV data and package mappings; these are not
+supported deployment targets. ClamAV detects known
 signatures and selected limits; heuristic script checks are review leads.
 Neither no-match nor no-detection proves a package or repository safe, and the
 tool does not provide comprehensive malware detection or system protection.
@@ -1215,15 +1257,15 @@ other.
 
 | Distribution | Package inventory | Vulnerability assessment |
 | --- | --- | --- |
-| Debian | Supported with `dpkg-query` | Debian OSV records, with numeric release and provable source package/version evidence; matching findings require traceable Debian Security Tracker references. |
-| Ubuntu | Supported with `dpkg-query` | Ubuntu OSV data for releases with suitable metadata and package/version evidence. |
-| Kali (primary target) | Supported with `dpkg-query` | Explicitly unsupported. No Kali-specific advisory provider or validated package/version mapping exists; Debian or Ubuntu records are not treated as authoritative for Kali. |
+| Kali Linux | **Only officially supported OS**; package inventory uses `dpkg-query` | Explicitly unsupported. No Kali-specific advisory provider or validated package/version mapping exists; Debian or Ubuntu records are not treated as authoritative for Kali. |
+| Debian | Not officially supported; compatibility behavior is not release-validated | Debian OSV compatibility code only; no support or deployment claim. |
+| Ubuntu | Not officially supported; compatibility behavior is not release-validated | Ubuntu OSV compatibility code only; no support or deployment claim. |
 | Other distributions | Unsupported | Requires review; no distribution-specific provider is configured. |
 | Windows | Unsupported | System information and tests can run, but package inventory and Linux vulnerability assessment are not supported. |
 
 Distribution detection reads `/etc/os-release` on Linux. The package scanner checks the primary distribution ID and invokes `dpkg-query` without a shell. The scanner does not detect Ubuntu Pro/ESM entitlement. Some advisories lack severity or complete version evidence, and Debian OSV coverage can be incomplete. Debian Security Tracker references are retained, but Tracker page notes are not fetched during normal scans. `no_known_match` only describes queried data and never proves safety.
 
-Kali is the primary implementation target for system information, `dpkg-query`
+Kali is the sole supported implementation target for system information, `dpkg-query`
 inventory, Debian archive parsing, ClamAV scanning, diagnostics, and the
 optional APT integration. These code paths have unit coverage; the APT hook and
 privileged lifecycle were verified in an isolated Docker Kali guest on
@@ -1298,11 +1340,53 @@ protocol compatibility, safe hook order, or cancellation timing.
 
 ## Tests
 
+### Current local validation (2026-12-25)
+
+The final-verification complete non-live run exited 0: **1,364 passed, 3
+skipped, and 9 deselected in 131.94 seconds** on 2026-12-25. It excluded live
+OSV and privileged real-APT tests. A focused host/package/repository/safe-run/
+wrapper selection passed **736 tests in 58.30 seconds**. The standalone fixed
+wrapper diagnostic runner exited 0: **61 passed in 0.37 seconds**. The runner
+uses a fixed test selection and rejects scanner and subprocess calls. These
+results establish local automated coverage; they do not validate a fresh
+Kali protected installation or its lifecycle.
+
+Final-release G1-G6 and G8-G14 have current evidence in
+`.unlazy/final-release/GATES.md`; G10/G11 passed through Unlazy in a
+tool-approved environment that preserved the trusted-PATH checks. Gate lint
+reported six non-blocking manual-gate/title warnings and `LINT OK`. G7 is
+marked NOT APPLICABLE to the Kali-only release because it exclusively requires
+Debian 12 lifecycle validation. Its checkbox remains unchecked and its
+historical evidence is preserved. Fresh Kali protected installation,
+rollback, upgrade/adoption, APT ordering, systemd state, and uninstall have not
+been validated; this limited core release makes no protected-deployment
+readiness claim.
+
+On the actual Kali 2026.3 host, text/JSON host assessment and text/JSON
+`--doctor` each exited 0. Host JSON reported package inventory success with
+4,240 packages and vulnerability assessment `unsupported`. A temporary benign
+`.deb` built under `/tmp` was
+parsed and fully scanned by ClamAV with `no_detection` and complete malware
+coverage; the command exited 1 because its vulnerability assessment was
+`unsupported` on Kali. A one-file temporary repository scan exited 0 with
+complete malware and static-review coverage. `--safe-run` on that fixture
+accepted the exact `RUN` token and completed `/usr/bin/true`. Scanning the full
+worktree exited 1 with both scan stages incomplete because symlinks and
+non-regular entries were skipped. These fixture results do not claim that a
+package is safe or that all worktree content was scanned.
+
 Install the project requirements, then run the deterministic offline suite:
 
 ```bash
-python -m pytest -v
+PATH=/usr/sbin:/usr/bin:/sbin:/bin .venv/bin/python -B -m pytest -q \
+  -p no:cacheprovider \
+  -m "not live_osv and not live_debian_osv and not real_apt"
 ```
+
+The exact recorded result above used this command: 1,364 passed, 3 skipped,
+and 9 deselected on 2026-12-25. To include live OSV or privileged real-APT
+coverage requires the corresponding network-enabled or isolated guest setup;
+neither was part of this release validation.
 
 GitHub Actions runs the offline suite and compile check on Python 3.11 through
 3.14 for pushes and pull requests. Python 3.10 is excluded because it reached
@@ -1317,9 +1401,11 @@ The unit tests mock operating-system commands and OSV responses, so they do not 
 
 ## Disposable guest validation
 
-Kali is the primary integration-test target. Debian and Ubuntu validation
-remains secondary compatibility coverage and does not substitute for Kali
-guest results.
+Kali is the only supported integration-test target. Historical Debian 12 CLI
+assessment evidence below is retained as compatibility history; it is not a
+release target or support claim and does not validate protected installation,
+APT integration, or lifecycle behavior. Debian deployment compatibility is
+outside this release scope.
 
 ### Automated real APT transaction tests (disposable guest only)
 
@@ -1418,7 +1504,10 @@ the container and verifies its absence. It fails unless the image, source test,
 scenario outcome, guest release, and isolation checks match the recorded
 contract.
 
-Use separate disposable Debian and Ubuntu VMs for real-host validation. Take a VM snapshot first and run the scanner as a normal, non-root user. The scanner is read-only, but the JSON command writes `scan.json` in the project directory. Debian 12 validation is complete as recorded below; Ubuntu validation is still pending.
+The following Debian 12 CLI record and Ubuntu checklist are retained as
+historical compatibility evidence only. They are not release validation tasks
+or support promises. Current final verification targets Kali Linux; no new
+Debian or Ubuntu validation is requested.
 
 ### Kali guest verification update (2026-11-09; cleanup completed 2026-11-13)
 
@@ -1476,7 +1565,7 @@ were untouched; and this is not CI automation. The containers were removed in
 the 2026-11-13 cleanup update above. No application source code was changed for
 this verification.
 
-### Debian VM checklist (completed)
+### Historical Debian 12 CLI assessment (not deployment validation)
 
 - [x] Confirm the VM is running Debian and note its release.
 - [x] From the project directory, create and activate a virtual environment, install dependencies, and run both report formats:
@@ -1499,7 +1588,7 @@ The real CLI was validated on Debian GNU/Linux 12 (bookworm), running kernel `6.
 
 These results are observations from that Debian VM, not guarantees for other hosts or future scans. A `vulnerable` result means matching advisory evidence was found; it does not confirm exploitability. `no_known_match` does not prove that a package or system is safe.
 
-### Ubuntu VM checklist
+### Historical Ubuntu checklist (out of release scope)
 
 - [ ] Confirm the VM is running Ubuntu and note its release.
 - [ ] From the project directory, create and activate a virtual environment, install dependencies, and run both report formats:
@@ -1516,7 +1605,7 @@ These results are observations from that Debian VM, not guarantees for other hos
 
 - [ ] Record the detected distribution and release, whether package inventory succeeded, the package count, the assessment status and source, and the scanner's exit code (`scan_exit_code`).
 
-**Ubuntu validation status: pending.** No real-host Ubuntu scan is recorded here.
+**Ubuntu validation status: not performed and not applicable to this Kali-only release.** No real-host Ubuntu scan is recorded here.
 
 The CLI exit code reflects package inventory and report writing. OSV retrieval can fail after a successful inventory; in that case the report should still show the inventory result and identify the assessment error. `no_known_match` only means no matching record was found in the queried data; it does not mean the system or package is safe. Kali package inventory is supported, but Kali vulnerability assessment remains explicitly unsupported; Debian or Ubuntu records are not authoritative for Kali.
 
@@ -1527,7 +1616,7 @@ APT guest verification is recorded in the [Kali guest verification update
 remains a read-only/abort-only probe and is not a substitute for that
 verification.
 
-Kali is the primary supported platform for system information, `dpkg-query`
+Kali is the only supported platform for system information, `dpkg-query`
 inventory, local `.deb` scanning, and the optional APT integration. Kali
 vulnerability assessment remains explicitly unsupported; tests must preserve
 that status. Unit tests and host-side checks do not validate APT protocol
@@ -1902,7 +1991,7 @@ future execution or dependency installation.
 - ClamAV scans only the temporary staged snapshot and may inspect supported nested archives. Unsupported or encrypted content, ClamAV errors, missing signatures, and timeouts do not produce a clean result. A `no_detection` result means only that this ClamAV run reported no known detection in the fully staged input; it does not guarantee that the repository is safe.
 - Malware findings are separate from OSV vulnerability findings. A ClamAV signature match is evidence reported by the scanner, not a complete assessment of repository security or a claim about exploitability.
 
-### Optional Debian EICAR check
+### Optional ClamAV EICAR check
 
 The EICAR test string is a harmless antivirus test signature, not actual
 malware. On a disposable Kali VM with `clamscan` and its signature database
@@ -1988,8 +2077,9 @@ found. Docker was present, but this account could not access its daemon socket.
 No guest was started and no image was downloaded. The later 2026-11-09 Docker
 guest verification supersedes this limitation for APT guest validation.
 
-The real-APT harness accepts Kali, Debian, and Ubuntu. On Kali, it verifies
-that the transaction report states vulnerability assessment is `unsupported`
+The historical real-APT harness recognizes Kali, Debian, and Ubuntu for
+compatibility scenarios; only Kali is a supported platform for this release.
+On Kali, it verifies that the transaction report states vulnerability assessment is `unsupported`
 and displays that no authoritative provider is configured before prompting.
 At the time of this status, this behavior was implemented but unverified in a
 Kali guest; it was verified in the isolated Docker Kali guest on 2026-11-09.

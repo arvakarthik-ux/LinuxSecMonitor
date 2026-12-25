@@ -34,7 +34,10 @@ from scanner.execution_guard import (
 from scanner.malware_scanner import MAX_PACKAGE_BYTES, MalwareAssessment, scan_deb
 from scanner.package_scanner import Package
 from scanner.repository_scanner import scan_repository
-from scanner.repository_malware_scanner import scan_repository_malware
+from scanner.repository_malware_scanner import (
+    MAX_REPORTED_SKIP_SIZE_BYTES,
+    scan_repository_malware,
+)
 from scanner.repository_security_scanner import scan_repository_security
 from scanner.vulnerability_assessment import assess_packages
 
@@ -600,10 +603,14 @@ def _render_repository_malware_text(assessment: dict[str, object]) -> str:
         lines.append("  Skipped-entry details:")
         for item in skipped_details:
             if isinstance(item, dict):
-                lines.append(
+                detail = (
                     f"    {terminal_text(item.get('path'), 'path unavailable')}: "
                     f"{terminal_text(item.get('reason'), 'reason unavailable')}"
                 )
+                size_bytes = item.get("size_bytes")
+                if type(size_bytes) is int and 0 <= size_bytes <= MAX_REPORTED_SKIP_SIZE_BYTES:
+                    detail += f"; observed size: {size_bytes} bytes"
+                lines.append(detail)
         omitted = assessment.get("skipped_entry_details_omitted", 0)
         if isinstance(omitted, int) and omitted > 0:
             lines.append(f"    … and {omitted} additional skipped details omitted")
@@ -685,6 +692,9 @@ def _render_repository_security_text(assessment: dict[str, object]) -> str:
                 f"{terminal_text(finding.get('rule_id'))} at "
                 f"{location}"
             )
+            context = finding.get("context")
+            if isinstance(context, str) and context.strip():
+                lines.append(f"      Context: {terminal_text(context)}")
             evidence = finding.get("evidence")
             explanation = finding.get("explanation")
             if isinstance(evidence, str) and evidence.strip():
