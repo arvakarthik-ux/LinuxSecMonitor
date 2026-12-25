@@ -1,8 +1,8 @@
 # LinuxSecMonitor - Comprehensive Security and Code Audit Report
 
-**Date:** 2026-10-31  
-**Auditor:** Senior Software Engineer / Linux Security Engineer / Python Developer / Code Auditor  
-**Project Version:** 0.1.0 (per pyproject.toml)  
+**Date:** 2026-10-31
+**Auditor:** Senior Software Engineer / Linux Security Engineer / Python Developer / Code Auditor
+**Project Version:** 0.1.0 (per pyproject.toml)
 **Historical target scope (2026-10-31):** Kali primary; Debian/Ubuntu secondary.
 **Current target scope (2026-12-25):** Kali Linux only. Debian/Ubuntu references
 in this archived audit are compatibility context, not support commitments.
@@ -160,8 +160,8 @@ scanner/
 ### 5.2 Detailed Findings
 
 #### HIGH-01: APT Hook Privilege Drop Timing
-**File:** `apt_hook.py:743-745`  
-**Component:** `run_apt_preinstall_hook`  
+**File:** `apt_hook.py:743-745`
+**Component:** `run_apt_preinstall_hook`
 **Evidence:**
 ```python
 # Terminal opened BEFORE privilege drop (line 737-741)
@@ -181,8 +181,8 @@ if any(path is not None for _, path, _, _ in pending):
 **Recommendation:** Open `/dev/tty` after privilege drop, or use a dedicated non-root helper for prompting.
 
 #### HIGH-02: ClamAV Binary Path Resolution Trusts PATH
-**File:** `repository_malware_scanner.py:439-454`  
-**Component:** `_find_clamscan`  
+**File:** `repository_malware_scanner.py:439-454`
+**Component:** `_find_clamscan`
 **Evidence:**
 ```python
 candidate_text = shutil.which("clamscan")
@@ -193,7 +193,7 @@ return str(resolved), None
 **Recommendation:** Use hardcoded `/usr/bin/clamscan` (like `_SYSTEM_COMMAND_PATHS` in main.py) or verify package ownership (`dpkg -S`).
 
 #### MEDIUM-01: Repository Scans Not Atomic (Concurrent Modification)
-**Files:** `repository_scanner.py`, `repository_malware_scanner.py`, `repository_security_scanner.py`  
+**Files:** `repository_scanner.py`, `repository_malware_scanner.py`, `repository_security_scanner.py`
 **Problem:** Each scanner walks the filesystem independently. A malicious concurrent writer could:
 - Add files between inventory and malware scan
 - Modify files between staging and ClamAV scan
@@ -202,7 +202,7 @@ return str(resolved), None
 **Recommendation:** Document clearly; consider single-pass composite scanner for `--safe-run`.
 
 #### MEDIUM-02: Incomplete Coverage Treated as "Review Required" Not "Block"
-**File:** `execution_guard.py:58-67`  
+**File:** `execution_guard.py:58-67`
 **Evidence:**
 ```python
 coverage_complete = (
@@ -217,13 +217,13 @@ coverage_complete = (
 **Recommendation:** Require `coverage_complete=True` for any approval path.
 
 #### MEDIUM-03: Error Messages May Leak Filesystem Paths
-**Files:** Multiple  
+**Files:** Multiple
 **Evidence:** `apt_hook.py:650` - `f"Could not safely open {relative_path}: {exc}"`; `repository_security_scanner.py:462` - `f"Could not read directory {'/'.join(parents) or '.'}: {exc}"`
 **Problem:** Internal filesystem paths exposed in error output. Could reveal directory structure.
 **Recommendation:** Sanitize paths in user-facing errors; log full paths only to debug/diagnostic streams.
 
 #### MEDIUM-04: ClamAV Timeout Preserves Partial Detections
-**File:** `repository_malware_scanner.py:248-261`  
+**File:** `repository_malware_scanner.py:248-261`
 **Evidence:**
 ```python
 def timeout(command, **kwargs):
@@ -236,7 +236,7 @@ def timeout(command, **kwargs):
 **Recommendation:** Timeout should always result in "error" or "incomplete", never "detected".
 
 #### MEDIUM-05: Maintainer Script Heuristics Not Comprehensive
-**File:** `malware_scanner.py:37-56`  
+**File:** `malware_scanner.py:37-56`
 **Evidence:** Only 3 rules: download-piped-to-shell, destructive-filesystem-command, startup-persistence-write
 **Problem:** Misses many dangerous patterns: `eval`, `source` with variable, `bash -c`, `python -c`, cron manipulation via `crontab`, systemd service installation, kernel module loading, capability manipulation.
 **Recommendation:** Expand rule set; consider integrating with existing tools (shellcheck, bandit) for broader coverage.
@@ -402,7 +402,7 @@ def timeout(command, **kwargs):
 ### 9.4 Documentation (Priority: Low)
 
 1. **Architecture decision records (ADRs)** for key security choices
-2. **Threat model document** 
+2. **Threat model document**
 3. **Deployment guide** for APT hook in production
 4. **Performance tuning guide** for large repositories
 
@@ -454,7 +454,7 @@ def timeout(command, **kwargs):
    - Actually isolate ClamAV/dpkg-deb execution
    - Prevent scanner compromise from malicious packages
 
-2. **Distributed scanning** 
+2. **Distributed scanning**
    - Central coordinator for fleet scanning
    - Shared vulnerability cache
    - Fleet-wide policy enforcement
