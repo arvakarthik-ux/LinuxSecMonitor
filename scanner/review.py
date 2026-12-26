@@ -11,6 +11,7 @@ import os
 import select
 import struct
 import termios
+import textwrap
 import time
 import tty
 from dataclasses import dataclass
@@ -160,12 +161,10 @@ def interactive_review(
         options = ["CONTINUE", "STOP", "DELETE CLONED REPOSITORY"]
         selected = 0
         deadline = time.monotonic() + max(0.1, timeout)
-        menu_rows = 4
-        first_draw = True
+        previous_menu_rows = 0
         while True:
-            if not first_draw:
-                write(f"\x1b[{menu_rows}A")
-            first_draw = False
+            if previous_menu_rows:
+                write(f"\x1b[{previous_menu_rows}A")
             menu = []
             for index, label in enumerate(options):
                 marker = ">" if selected == index else " "
@@ -176,9 +175,27 @@ def interactive_review(
                 if not continue_enabled and blocked_reason
                 else "Use Up/Down arrows, Enter to select, Ctrl+C to cancel."
             )
+            # Keep the final terminal cell unused: writing into it can trigger
+            # an implicit wrap on terminals with delayed auto-wrap semantics.
+            width = max(1, columns - 1)
+            rendered = []
             for line in menu:
-                # Leave the last terminal cell unused to avoid auto-wrap.
-                write("\x1b[2K" + line[:max(1, columns - 1)] + "\r\n")
+                wrapped = textwrap.wrap(
+                    line, width=width, break_long_words=True,
+                    break_on_hyphens=False, replace_whitespace=True,
+                )
+                rendered.extend(wrapped or [""])
+            current_menu_rows = len(rendered)
+            for line in rendered:
+                write("\x1b[2K" + line + "\r\n")
+            # Clear rows left by a menu that became shorter after resize, then
+            # return the cursor to the end of the newly rendered menu.
+            leftover_rows = max(0, previous_menu_rows - current_menu_rows)
+            for _ in range(leftover_rows):
+                write("\x1b[2K\r\n")
+            if leftover_rows:
+                write(f"\x1b[{leftover_rows}A")
+            previous_menu_rows = current_menu_rows
             key, new_size = read_key(deadline, (rows, columns))
             if key == "resize":
                 rows, columns = new_size

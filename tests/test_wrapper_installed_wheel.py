@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import pty
+import re
 import shlex
 import select
 import signal
@@ -897,7 +898,12 @@ class TestInstalledPostCloneReview:
 
         combined = proc.stdout + proc.stderr
         assert proc.returncode == 1, combined
-        assert blocked_text in combined
+        # The interactive menu wraps long reasons at the PTY's current width.
+        # Normalize terminal control sequences and visual line breaks while
+        # retaining an exact semantic assertion for the full explanation.
+        rendered_text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", combined)
+        rendered_text = " ".join(rendered_text.split())
+        assert blocked_text in rendered_text
         assert "snapshot review accepted" not in combined
         assert "Type exactly RUN" not in combined
         assert (destination / ".git").is_dir()

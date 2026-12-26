@@ -109,6 +109,86 @@ def test_menu_displays_three_separate_choices():
     assert output.count("Coverage: complete") == 1
 
 
+def test_long_blocked_reason_is_wrapped_without_losing_characters():
+    reason = "repository inspection is incomplete (security=incomplete_coverage)"
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+    terminal = os.fdopen(slave, "r+b", buffering=0)
+    original = termios.tcgetattr(slave)
+
+    def send():
+        time.sleep(0.05)
+        os.write(master, b"\x1b[B\r")
+
+    worker = threading.Thread(target=send)
+    worker.start()
+    try:
+        result = interactive_review(
+            operation="Git clone", target="repo", report="incomplete",
+            continue_enabled=False, blocked_reason=reason, terminal=terminal,
+            timeout=2,
+        )
+        worker.join(2)
+        captured = bytearray()
+        while select.select([master], [], [], 0)[0]:
+            captured.extend(os.read(master, 65536))
+        output = captured.decode("utf-8", "replace")
+        plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
+        visible = " ".join(plain.replace("\r\n", " ").split())
+        assert result.action == "stop"
+        assert reason in visible
+        assert "coverage)" in visible
+        assert "CONTINUE (disabled)" in visible
+        assert termios.tcgetattr(slave) == original
+    finally:
+        terminal.close()
+        os.close(master)
+
+
+def test_resize_recalculates_wrapped_menu_in_both_directions():
+    reason = "repository inspection is incomplete (security=incomplete_coverage)"
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+    terminal = os.fdopen(slave, "r+b", buffering=0)
+    original = termios.tcgetattr(slave)
+
+    def send_after_resize():
+        time.sleep(0.08)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        time.sleep(0.08)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+        time.sleep(0.08)
+        os.write(master, b"\x1b[B\r")
+
+    worker = threading.Thread(target=send_after_resize)
+    worker.start()
+    try:
+        result = interactive_review(
+            operation="Git clone", target="repo", report="incomplete",
+            continue_enabled=False, blocked_reason=reason, terminal=terminal,
+            timeout=2,
+        )
+        worker.join(2)
+        captured = bytearray()
+        while select.select([master], [], [], 0)[0]:
+            captured.extend(os.read(master, 65536))
+        output = captured.decode("utf-8", "replace")
+        visible = _visible_screen(output)
+        assert result.action == "stop"
+        plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
+        screen_text = " ".join(plain.replace("\r\n", " ").split())
+        assert reason in screen_text
+        assert "coverage)" in screen_text
+        assert sum("CONTINUE unavailable:" in line for line in visible) == 1
+        assert sum("coverage)" in line for line in visible) == 1
+        assert "\x1b[6A" in output
+        assert "\x1b[4A" in output
+        assert termios.tcgetattr(slave) == original
+    finally:
+        terminal.close()
+        os.close(master)
+
+
 def test_menu_redraw_keeps_exactly_one_menu_and_selection():
     result, _, _, output = _run_with_keys(b"\x1b[B\r")
     assert result.action == "stop"
